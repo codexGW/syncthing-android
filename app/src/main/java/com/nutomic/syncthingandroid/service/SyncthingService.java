@@ -528,19 +528,44 @@ public class SyncthingService extends Service {
             mApi = null;
         }
 
+        boolean shutdownConfirmed = true;
         if (mSyncthingRunnable != null) {
-            mSyncthingRunnable.killSyncthing();
+            boolean killed = mSyncthingRunnable.killSyncthing();
+            boolean threadStopped = true;
             if (mSyncthingRunnableThread != null) {
                 Log.v(TAG, "Waiting for mSyncthingRunnableThread to finish after killSyncthing ...");
                 try {
-                    mSyncthingRunnableThread.join();
+                    mSyncthingRunnableThread.join(10000);
+                    if (mSyncthingRunnableThread.isAlive()) {
+                        Log.w(TAG, "mSyncthingRunnableThread still alive after join timeout; retrying killSyncthing");
+                        killed = mSyncthingRunnable.killSyncthing();
+                        mSyncthingRunnableThread.join(5000);
+                    }
                 } catch (InterruptedException e) {
                     Log.w(TAG, "mSyncthingRunnableThread InterruptedException");
+                    Thread.currentThread().interrupt();
                 }
+                threadStopped = !mSyncthingRunnableThread.isAlive();
+            }
+            boolean stopConfirmed = killed && threadStopped && mSyncthingRunnable.isStopConfirmed();
+            if (stopConfirmed) {
                 Log.v(TAG, "Finished mSyncthingRunnableThread.");
                 mSyncthingRunnableThread = null;
+                mSyncthingRunnable = null;
+            } else {
+                Log.e(TAG, "Failed to confirm Syncthing shutdown (killed=" + killed
+                        + ", threadStopped=" + threadStopped
+                        + ", runnableStopConfirmed=" + mSyncthingRunnable.isStopConfirmed()
+                        + "); retaining lifecycle references");
+                shutdownConfirmed = false;
             }
-            mSyncthingRunnable = null;
+        } else {
+            // Clean up any verified orphan Syncthing process owned by this package/profile
+            // even on a fresh service instance before mSyncthingRunnable is created.
+            shutdownConfirmed = SyncthingRunnable.killOrphanSyncthing(this, mPreferences);
+            if (!shutdownConfirmed) {
+                Log.e(TAG, "Failed to confirm orphan Syncthing cleanup during shutdown");
+            }
         }
         if (startupTaskIsRunning()) {
             mStartupTask.cancel(true);
@@ -549,6 +574,12 @@ public class SyncthingService extends Service {
                 mStartupTask.get();
             } catch (Exception e) { }
             mStartupTask = null;
+        }
+        if (!shutdownConfirmed) {
+            synchronized(mStateLock) {
+                onServiceStateChange(State.ERROR);
+            }
+            return;
         }
         onKilledListener.onKilled();
     }

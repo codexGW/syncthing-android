@@ -39,13 +39,14 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.nutomic.syncthingandroid"
+        applicationId = "io.github.codexgw.syncthingandroid"
         minSdk = 21
         targetSdk = 33
         versionCode = 4395
         versionName = "1.28.1"
-        testApplicationId = "com.nutomic.syncthingandroid.test"
+        testApplicationId = "io.github.codexgw.syncthingandroid.test"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        resValue("string", "app_label", "Syncthing")
     }
 
     signingConfigs {
@@ -60,6 +61,7 @@ android {
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".debug"
+            resValue("string", "app_label", "Syncthing (Debug)")
             isDebuggable = true
             isJniDebuggable = true
             isRenderscriptDebuggable = true

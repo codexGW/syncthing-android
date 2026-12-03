@@ -6,6 +6,8 @@ import android.content.Context;
 import android.os.Build;
 import android.os.Environment;
 
+import com.nutomic.syncthingandroid.BuildConfig;
+
 import java.io.File;
 import java.util.concurrent.TimeUnit;
 
@@ -68,7 +70,7 @@ public class Constants {
      * Directory where config is exported to and imported from.
      */
     public static final File EXPORT_PATH =
-            new File(Environment.getExternalStorageDirectory(), "backups/syncthing");
+            new File(Environment.getExternalStorageDirectory(), "backups/" + BuildConfig.APPLICATION_ID);
 
     /**
      * File in the config folder that contains configuration.

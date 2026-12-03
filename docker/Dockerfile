@@ -49,7 +49,7 @@ ARG SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --sdk_root=$
 RUN (yes || true) | $SDKMANAGER --licenses > /dev/null
 
 # NDK version (must stay aligned with root build.gradle.kts ndkVersionShared)
-ENV NDK_VERSION=25.2.9519653
+ENV NDK_VERSION=28.2.13676358
 
 # Install required Android SDK packages and NDK (obsolete 'tools' package dropped)
 RUN $SDKMANAGER \
