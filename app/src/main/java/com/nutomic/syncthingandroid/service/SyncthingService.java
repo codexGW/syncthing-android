@@ -525,7 +525,7 @@ public class SyncthingService extends Service {
           */
          if (mPollWebGuiAvailableTask == null) {
              mPollWebGuiAvailableTask = new PollWebGuiAvailableTask(
-                this, getWebGuiUrl(), mConfig.getApiKey(), result -> {
+                this, getWebGuiUrl(), mConfig.getApiKey(), healthBody -> {
                     if (!mLifecycle.isCurrentGeneration(generation)) {
                         Log.v(TAG, "Ignoring health callback from superseded generation " + generation);
                         return;
