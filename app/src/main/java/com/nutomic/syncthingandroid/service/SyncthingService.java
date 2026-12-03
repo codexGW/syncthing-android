@@ -547,13 +547,16 @@ public class SyncthingService extends Service {
                 }
                 threadStopped = !mSyncthingRunnableThread.isAlive();
             }
-            if (killed && threadStopped) {
+            boolean stopConfirmed = killed && threadStopped && mSyncthingRunnable.isStopConfirmed();
+            if (stopConfirmed) {
                 Log.v(TAG, "Finished mSyncthingRunnableThread.");
                 mSyncthingRunnableThread = null;
                 mSyncthingRunnable = null;
             } else {
                 Log.e(TAG, "Failed to confirm Syncthing shutdown (killed=" + killed
-                        + ", threadStopped=" + threadStopped + "); retaining lifecycle references");
+                        + ", threadStopped=" + threadStopped
+                        + ", runnableStopConfirmed=" + mSyncthingRunnable.isStopConfirmed()
+                        + "); retaining lifecycle references");
                 shutdownConfirmed = false;
             }
         } else {

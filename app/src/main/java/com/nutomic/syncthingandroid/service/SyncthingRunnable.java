@@ -68,6 +68,8 @@ public class SyncthingRunnable implements Runnable {
     private final Object mProcessLock = new Object();
     private Process mProcess;
     private boolean mStopRequested;
+    private boolean mStopCleanupFailed;
+    private int mLaunchGeneration;
 
     private final Context mContext;
     private final File mSyncthingBinary;
@@ -185,12 +187,18 @@ public class SyncthingRunnable implements Runnable {
 
             boolean stopNow;
             synchronized (mProcessLock) {
+                mLaunchGeneration++;
                 mProcess = process;
                 stopNow = mStopRequested;
             }
             if (stopNow) {
                 Log.i(TAG, "Stop requested during Syncthing launch; terminating newly launched process");
-                stopManagedAndOrphans(process);
+                boolean stopped = stopManagedAndOrphans(process);
+                if (!stopped) {
+                    synchronized (mProcessLock) {
+                        mStopCleanupFailed = true;
+                    }
+                }
                 return capturedStdOut;
             }
 
@@ -339,7 +347,9 @@ public class SyncthingRunnable implements Runnable {
             }
             String parsed = null;
             boolean isOwnershipOption = false;
-            if ("-home".equals(arg) || "--home".equals(arg) || "-generate".equals(arg)) {
+            if ("-home".equals(arg) || "--home".equals(arg)
+                    || "-generate".equals(arg) || "--generate".equals(arg)
+                    || "-config".equals(arg) || "--config".equals(arg)) {
                 isOwnershipOption = true;
                 if (i + 1 >= cmdlineArgs.size()) {
                     return null;
@@ -354,6 +364,15 @@ public class SyncthingRunnable implements Runnable {
             } else if (arg.startsWith("-generate=")) {
                 isOwnershipOption = true;
                 parsed = arg.substring("-generate=".length());
+            } else if (arg.startsWith("--generate=")) {
+                isOwnershipOption = true;
+                parsed = arg.substring("--generate=".length());
+            } else if (arg.startsWith("-config=")) {
+                isOwnershipOption = true;
+                parsed = arg.substring("-config=".length());
+            } else if (arg.startsWith("--config=")) {
+                isOwnershipOption = true;
+                parsed = arg.substring("--config=".length());
             }
 
             if (isOwnershipOption) {
@@ -991,7 +1010,16 @@ public class SyncthingRunnable implements Runnable {
      * @return true only when zero verified owned processes are confirmed running.
      */
     public static boolean killOrphanSyncthing(Context context, SharedPreferences preferences) {
-        return killOrphanSyncthing(context, isRootModeEnabled(preferences));
+        boolean rootConfigured = preferences != null
+                && preferences.getBoolean(Constants.PREF_USE_ROOT, false);
+        if (rootConfigured) {
+            if (!Shell.SU.available()) {
+                Log.e(TAG, "Root mode is enabled in preferences but su is unavailable; cannot confirm root orphan cleanup");
+                return false;
+            }
+            return killOrphanSyncthing(context, true);
+        }
+        return killOrphanSyncthing(context, false);
     }
 
     private static boolean killOrphanSyncthing(Context context, boolean useRoot) {
@@ -1065,8 +1093,18 @@ public class SyncthingRunnable implements Runnable {
         String targetHome = filesDir.getAbsolutePath();
         String targetHomeCanon = canonicalPath(filesDir);
 
-        if (!mUseRoot) {
+        boolean rootRequired = mUseRoot
+                || (mPreferences != null && mPreferences.getBoolean(Constants.PREF_USE_ROOT, false));
+        if (!rootRequired) {
             return killProcessesNonRoot(managed, targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        }
+
+        if (!Shell.SU.available()) {
+            Log.e(TAG, "Root mode is required for shutdown cleanup but su is unavailable");
+            if (managed != null && isProcessAlive(managed)) {
+                destroyManagedProcess(managed, true);
+            }
+            return false;
         }
 
         // In root mode, su may fork or exec; terminate verified root daemon first, then ensure
@@ -1084,6 +1122,16 @@ public class SyncthingRunnable implements Runnable {
     }
 
     /**
+     * Returns true only when a stop was requested, no launch-thread cleanup failure occurred,
+     * and no managed process remains alive.
+     */
+    public boolean isStopConfirmed() {
+        synchronized (mProcessLock) {
+            return mStopRequested && !mStopCleanupFailed && !isProcessAlive(mProcess);
+        }
+    }
+
+    /**
      * Stops this instance's managed Syncthing process (or records a pending stop if launch
      * is still in progress) and confirms any verified orphan owned by this package/profile
      * has exited before returning.
@@ -1092,9 +1140,11 @@ public class SyncthingRunnable implements Runnable {
      */
     public boolean killSyncthing() {
         Process managed;
+        int launchGenBefore;
         synchronized (mProcessLock) {
             mStopRequested = true;
             managed = mProcess;
+            launchGenBefore = mLaunchGeneration;
         }
 
         boolean stopped = stopManagedAndOrphans(managed);
@@ -1105,6 +1155,13 @@ public class SyncthingRunnable implements Runnable {
         }
         if (currentManaged != null && currentManaged != managed) {
             stopped = stopManagedAndOrphans(currentManaged) && stopped;
+        }
+        synchronized (mProcessLock) {
+            if (!stopped) {
+                mStopCleanupFailed = true;
+            } else if (mLaunchGeneration == launchGenBefore && !isProcessAlive(mProcess)) {
+                mStopCleanupFailed = false;
+            }
         }
         return stopped;
     }
