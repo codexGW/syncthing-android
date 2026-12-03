@@ -73,12 +73,22 @@ public class WebGuiActivity extends StateDialogActivity
          */
         @Override
         public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+            if (mCaCert == null || error == null || error.getCertificate() == null) {
+                Log.w(TAG, "Missing CA certificate or SSL error certificate");
+                handler.cancel();
+                return;
+            }
             try {
-                // Use reflection to access the private mX509Certificate field of SslCertificate
                 SslCertificate sslCert = error.getCertificate();
-                Field f = sslCert.getClass().getDeclaredField("mX509Certificate");
-                f.setAccessible(true);
-                X509Certificate cert = (X509Certificate)f.get(sslCert);
+                X509Certificate cert;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cert = sslCert.getX509Certificate();
+                } else {
+                    // Use reflection to access the private mX509Certificate field of SslCertificate on API < 29
+                    Field f = sslCert.getClass().getDeclaredField("mX509Certificate");
+                    f.setAccessible(true);
+                    cert = (X509Certificate) f.get(sslCert);
+                }
                 if (cert == null) {
                     Log.w(TAG, "X509Certificate reference invalid");
                     handler.cancel();

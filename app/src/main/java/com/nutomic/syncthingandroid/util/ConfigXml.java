@@ -3,12 +3,8 @@ package com.nutomic.syncthingandroid.util;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
-import android.os.Environment;
-import android.preference.PreferenceManager;
-import android.text.TextUtils;
 import android.util.Log;
 
-import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.service.Constants;
 import com.nutomic.syncthingandroid.service.SyncthingRunnable;
 
@@ -19,16 +15,12 @@ import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 import org.xml.sax.SAXException;
 
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.InputStreamReader;
 import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URL;
-import java.util.Locale;
-import java.util.Random;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.ArrayList;
+import java.util.List;
 
 import javax.inject.Inject;
 import javax.xml.parsers.DocumentBuilder;
@@ -51,7 +43,7 @@ public class ConfigXml {
     }
 
     private static final String TAG = "ConfigXml";
-    private static final int FOLDER_ID_APPENDIX_LENGTH = 4;
+    private static final String DEVICE_ID_REGEX = "^([A-Z0-9]{7}-){7}[A-Z0-9]{7}$";
 
     private final Context mContext;
     @Inject SharedPreferences mPreferences;
@@ -76,12 +68,11 @@ public class ConfigXml {
 
             Log.i(TAG, "Starting syncthing to retrieve local device id.");
             String logOutput = new SyncthingRunnable(context, SyncthingRunnable.Command.deviceid).run(true);
-            String localDeviceID = logOutput.replace("\n", "");
+            String localDeviceID = extractDeviceId(logOutput);
             // Verify local device ID is correctly formatted.
-            if (localDeviceID.matches("^([A-Z0-9]{7}-){7}[A-Z0-9]{7}$")) {
+            if (localDeviceID.matches(DEVICE_ID_REGEX)) {
                 changed = changeLocalDeviceName(localDeviceID) || changed;
             }
-            changed = changeDefaultFolder() || changed;
 
             // Save changes if we made any.
             if (changed) {
@@ -105,104 +96,138 @@ public class ConfigXml {
         Log.i(TAG, "Loaded Syncthing config file");
     }
 
+    static String extractDeviceId(String logOutput) {
+        if (logOutput == null) {
+            return "";
+        }
+        String trimmedAll = logOutput.trim();
+        if (trimmedAll.matches(DEVICE_ID_REGEX)) {
+            return trimmedAll;
+        }
+        for (String line : logOutput.split("\\r?\\n")) {
+            String trimmedLine = line.trim();
+            if (trimmedLine.matches(DEVICE_ID_REGEX)) {
+                return trimmedLine;
+            }
+        }
+        return trimmedAll;
+    }
+
     public URL getWebGuiUrl() {
         String urlProtocol = Constants.osSupportsTLS12() ? "https" : "http";
         try {
-            return new URL(urlProtocol + "://" + getGuiElement().getElementsByTagName("address").item(0).getTextContent());
+            Element gui = getGuiElement();
+            Element address = gui != null ? getDirectChildElement(gui, "address") : null;
+            if (address == null) {
+                throw new RuntimeException("Missing <address> element in <gui>");
+            }
+            return new URL(urlProtocol + "://" + address.getTextContent());
         } catch (MalformedURLException e) {
             throw new RuntimeException("Failed to parse web interface URL", e);
         }
     }
 
     public String getApiKey() {
-        return getGuiElement().getElementsByTagName("apikey").item(0).getTextContent();
+        Element gui = getGuiElement();
+        Element apikey = gui != null ? getDirectChildElement(gui, "apikey") : null;
+        return apikey != null ? apikey.getTextContent() : "";
     }
 
     public String getUserName() {
-        return getGuiElement().getElementsByTagName("user").item(0).getTextContent();
+        Element gui = getGuiElement();
+        Element user = gui != null ? getDirectChildElement(gui, "user") : null;
+        return user != null ? user.getTextContent() : "";
     }
 
     /**
      * Updates the config file.
      *
-     * Sets ignorePerms flag to true on every folder, force enables TLS, sets the
-     * username/password, and disables weak hash checking.
+     * Sets ignorePerms flag to true and hashers to 1 on every top-level folder
+     * (leaving defaults/folder untouched), force enables TLS, and sets the
+     * username/password.
      */
     @SuppressWarnings("SdCardPath")
     public void updateIfNeeded() {
+        if (updateConfigDocument(mConfig, Constants.osSupportsTLS12())) {
+            saveChanges();
+        }
+    }
+
+    /**
+     * Pure-Java helper that applies wrapper updates directly to the parsed config DOM.
+     * Only direct {@code <configuration>/<folder>} children are mutated so Syncthing v2's
+     * {@code <defaults><folder .../></defaults>} template stays untouched.
+     */
+    static boolean updateConfigDocument(Document config, boolean forceHttps) {
+        if (config == null || config.getDocumentElement() == null) {
+            return false;
+        }
+        Element root = config.getDocumentElement();
         boolean changed = false;
 
         /* Perform one-time migration tasks on syncthing's config file when coming from an older config version. */
-        changed = migrateSyncthingOptions() || changed;
+        changed = migrateSyncthingOptions(root) || changed;
 
-        /* Get refs to important config objects */
-        NodeList folders = mConfig.getDocumentElement().getElementsByTagName("folder");
-
-        /* Section - folders */
-        for (int i = 0; i < folders.getLength(); i++) {
-            Element r = (Element) folders.item(i);
+        /* Section - direct top-level folders only (never descend into <defaults>) */
+        for (Element r : getDirectChildElements(root, "folder")) {
             // Set ignorePerms attribute.
             if (!r.hasAttribute("ignorePerms") ||
                     !Boolean.parseBoolean(r.getAttribute("ignorePerms"))) {
-                Log.i(TAG, "Set 'ignorePerms' on folder " + r.getAttribute("id"));
                 r.setAttribute("ignorePerms", Boolean.toString(true));
                 changed = true;
             }
 
             // Set 'hashers' (see https://github.com/syncthing/syncthing-android/issues/384) on the
             // given folder.
-            changed = setConfigElement(r, "hashers", "1") || changed;
+            changed = setDirectConfigElement(config, r, "hashers", "1") || changed;
         }
 
         /* Section - GUI */
-        Element gui = getGuiElement();
+        Element gui = getDirectChildElement(root, "gui");
+        if (gui != null) {
+            // Platform-specific: Force REST API and Web UI access to use TLS 1.2 or not.
+            if (!gui.hasAttribute("tls") ||
+                    Boolean.parseBoolean(gui.getAttribute("tls")) != forceHttps) {
+                gui.setAttribute("tls", forceHttps ? "true" : "false");
+                changed = true;
+            }
 
-        // Platform-specific: Force REST API and Web UI access to use TLS 1.2 or not.
-        Boolean forceHttps = Constants.osSupportsTLS12();
-        if (!gui.hasAttribute("tls") ||
-                Boolean.parseBoolean(gui.getAttribute("tls")) != forceHttps) {
-            gui.setAttribute("tls", forceHttps ? "true" : "false");
-            changed = true;
-        }
+            // Set user to "syncthing"
+            changed = setDirectConfigElement(config, gui, "user", "syncthing") || changed;
 
-        // Set user to "syncthing"
-        changed = setConfigElement(gui, "user", "syncthing") || changed;
-
-        // Set password to the API key
-        Node password = gui.getElementsByTagName("password").item(0);
-        if (password == null) {
-            password = mConfig.createElement("password");
-            gui.appendChild(password);
-        }
-        String apikey = getApiKey();
-        String pw = password.getTextContent();
-        boolean passwordOk;
-        try {
-            passwordOk = !TextUtils.isEmpty(pw) && BCrypt.checkpw(apikey, pw);
-        } catch (IllegalArgumentException e) {
-            Log.w(TAG, "Malformed password", e);
-            passwordOk = false;
-        }
-        if (!passwordOk) {
-            Log.i(TAG, "Updating password");
-            password.setTextContent(BCrypt.hashpw(apikey, BCrypt.gensalt(4)));
-            changed = true;
+            // Set password to the API key
+            Element apikeyElem = getDirectChildElement(gui, "apikey");
+            String apikey = apikeyElem != null ? apikeyElem.getTextContent() : null;
+            if (apikey != null && !apikey.isEmpty()) {
+                Element password = getDirectChildElement(gui, "password");
+                if (password == null) {
+                    password = config.createElement("password");
+                    gui.appendChild(password);
+                }
+                String pw = password.getTextContent();
+                boolean passwordOk;
+                try {
+                    passwordOk = pw != null && !pw.isEmpty() && BCrypt.checkpw(apikey, pw);
+                } catch (IllegalArgumentException e) {
+                    passwordOk = false;
+                }
+                if (!passwordOk) {
+                    password.setTextContent(BCrypt.hashpw(apikey, BCrypt.gensalt(4)));
+                    changed = true;
+                }
+            }
         }
 
         /* Section - options */
-        // Disable weak hash benchmark for faster startup.
-        // https://github.com/syncthing/syncthing/issues/4348
-        Element options = (Element) mConfig.getDocumentElement()
-                .getElementsByTagName("options").item(0);
-        changed = setConfigElement(options, "weakHashSelectionMethod", "never") || changed;
-
-        /* Dismiss "fsWatcherNotification" according to https://github.com/syncthing/syncthing-android/pull/1051 */
-        NodeList childNodes = options.getChildNodes();
-        for (int i = 0; i < childNodes.getLength(); i++) {
-            Node node = childNodes.item(i);
-            if (node.getNodeName().equals("unackedNotificationID")) {
-                if (node.equals("fsWatcherNotification")) {
-                    Log.i(TAG, "Remove found unackedNotificationID 'fsWatcherNotification'.");
+        Element options = getDirectChildElement(root, "options");
+        if (options != null) {
+            /* Dismiss "fsWatcherNotification" according to https://github.com/syncthing/syncthing-android/pull/1051 */
+            NodeList childNodes = options.getChildNodes();
+            for (int i = 0; i < childNodes.getLength(); i++) {
+                Node node = childNodes.item(i);
+                if (node.getNodeType() == Node.ELEMENT_NODE
+                        && "unackedNotificationID".equals(node.getNodeName())
+                        && "fsWatcherNotification".equals(node.getTextContent())) {
                     options.removeChild(node);
                     changed = true;
                     break;
@@ -210,62 +235,87 @@ public class ConfigXml {
             }
         }
 
-        // Save changes if we made any.
-        if (changed) {
-            saveChanges();
-        }
+        return changed;
     }
 
     /**
      * Updates syncthing options to a version specific target setting in the config file.
      *
      * Used for one-time config migration from a lower syncthing version to the current version.
-     * Enables filesystem watcher.
+     * Enables filesystem watcher on direct top-level folders only.
      * Returns if changes to the config have been made.
      */
-    private boolean migrateSyncthingOptions () {
-        /* Read existing config version */
-        int iConfigVersion = Integer.parseInt(mConfig.getDocumentElement().getAttribute("version"));
+    private static boolean migrateSyncthingOptions(Element root) {
+        String versionAttr = root.getAttribute("version");
+        if (versionAttr == null || versionAttr.isEmpty()) {
+            return false;
+        }
+        int iConfigVersion;
+        try {
+            iConfigVersion = Integer.parseInt(versionAttr.trim());
+        } catch (NumberFormatException e) {
+            return false;
+        }
         int iOldConfigVersion = iConfigVersion;
-        Log.i(TAG, "Found existing config version " + Integer.toString(iConfigVersion));
 
         /* Check if we have to do manual migration from version X to Y */
         if (iConfigVersion == 27) {
             /* fsWatcher transition - https://github.com/syncthing/syncthing/issues/4882 */
-            Log.i(TAG, "Migrating config version " + Integer.toString(iConfigVersion) + " to 28 ...");
-
-            /* Enable fsWatcher for all folders */
-            NodeList folders = mConfig.getDocumentElement().getElementsByTagName("folder");
-            for (int i = 0; i < folders.getLength(); i++) {
-                Element r = (Element) folders.item(i);
-
+            for (Element r : getDirectChildElements(root, "folder")) {
                 // Enable "fsWatcherEnabled" attribute and set default delay.
-                Log.i(TAG, "Set 'fsWatcherEnabled', 'fsWatcherDelayS' on folder " + r.getAttribute("id"));
                 r.setAttribute("fsWatcherEnabled", "true");
                 r.setAttribute("fsWatcherDelayS", "10");
             }
 
             /**
-            * Set config version to 28 after manual config migration
-            * This prevents "unackedNotificationID" getting populated
-            * with the fsWatcher GUI notification.
-            */
+             * Set config version to 28 after manual config migration
+             * This prevents "unackedNotificationID" getting populated
+             * with the fsWatcher GUI notification.
+             */
             iConfigVersion = 28;
         }
 
         if (iConfigVersion != iOldConfigVersion) {
-            mConfig.getDocumentElement().setAttribute("version", Integer.toString(iConfigVersion));
-            Log.i(TAG, "New config version is " + Integer.toString(iConfigVersion));
+            root.setAttribute("version", Integer.toString(iConfigVersion));
             return true;
         } else {
             return false;
         }
     }
 
-    private boolean setConfigElement(Element parent, String tagName, String textContent) {
-        Node element = parent.getElementsByTagName(tagName).item(0);
+    private static List<Element> getDirectChildElements(Element parent, String tagName) {
+        List<Element> result = new ArrayList<>();
+        if (parent == null) {
+            return result;
+        }
+        NodeList children = parent.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            Node node = children.item(i);
+            if (node.getNodeType() == Node.ELEMENT_NODE && tagName.equals(node.getNodeName())) {
+                result.add((Element) node);
+            }
+        }
+        return result;
+    }
+
+    private static Element getDirectChildElement(Element parent, String tagName) {
+        if (parent == null) {
+            return null;
+        }
+        NodeList children = parent.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            Node node = children.item(i);
+            if (node.getNodeType() == Node.ELEMENT_NODE && tagName.equals(node.getNodeName())) {
+                return (Element) node;
+            }
+        }
+        return null;
+    }
+
+    private static boolean setDirectConfigElement(Document config, Element parent, String tagName, String textContent) {
+        Element element = getDirectChildElement(parent, tagName);
         if (element == null) {
-            element = mConfig.createElement(tagName);
+            element = config.createElement(tagName);
             parent.appendChild(element);
         }
         if (!textContent.equals(element.getTextContent())) {
@@ -276,7 +326,7 @@ public class ConfigXml {
     }
 
     private Element getGuiElement() {
-        return (Element) mConfig.getDocumentElement().getElementsByTagName("gui").item(0);
+        return getDirectChildElement(mConfig.getDocumentElement(), "gui");
     }
 
     /**
@@ -288,53 +338,14 @@ public class ConfigXml {
      * Returns if changes to the config have been made.
      */
     private boolean changeLocalDeviceName(String localDeviceID) {
-        NodeList childNodes = mConfig.getDocumentElement().getChildNodes();
-        for (int i = 0; i < childNodes.getLength(); i++) {
-            Node node = childNodes.item(i);
-            if (node.getNodeName().equals("device")) {
-                if (((Element) node).getAttribute("id").equals(localDeviceID)) {
-                    Log.i(TAG, "changeLocalDeviceName: Rename device ID " + localDeviceID + " to " + Build.MODEL);
-                    ((Element) node).setAttribute("name", Build.MODEL);
-                    return true;
-                }
+        for (Element device : getDirectChildElements(mConfig.getDocumentElement(), "device")) {
+            if (localDeviceID.equals(device.getAttribute("id"))) {
+                Log.i(TAG, "changeLocalDeviceName: Rename device ID " + localDeviceID + " to " + Build.MODEL);
+                device.setAttribute("name", Build.MODEL);
+                return true;
             }
         }
         return false;
-    }
-
-    /**
-     * Change default folder id to camera and path to camera folder path.
-     * Returns if changes to the config have been made.
-     */
-    private boolean changeDefaultFolder() {
-        Element folder = (Element) mConfig.getDocumentElement()
-                .getElementsByTagName("folder").item(0);
-        String deviceModel = Build.MODEL
-                .replace(" ", "_")
-                .toLowerCase(Locale.US)
-                .replaceAll("[^a-z0-9_-]", "");
-        String defaultFolderId = deviceModel + "_" + generateRandomString(FOLDER_ID_APPENDIX_LENGTH);
-        folder.setAttribute("label", mContext.getString(R.string.default_folder_label));
-        folder.setAttribute("id", mContext.getString(R.string.default_folder_id, defaultFolderId));
-        folder.setAttribute("path", Environment
-                .getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM).getAbsolutePath());
-        folder.setAttribute("type", Constants.FOLDER_TYPE_SEND_ONLY);
-        folder.setAttribute("fsWatcherEnabled", "true");
-        folder.setAttribute("fsWatcherDelayS", "10");
-        return true;
-    }
-
-    /**
-     * Generates a random String with a given length
-     */
-    private String generateRandomString(int length) {
-        char[] chars = "abcdefghjkmnpqrstuvwxyz123456789".toCharArray();
-        Random random = new Random();
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < length; ++i) {
-            sb.append(chars[random.nextInt(chars.length)]);
-        }
-        return sb.toString();
     }
 
     /**

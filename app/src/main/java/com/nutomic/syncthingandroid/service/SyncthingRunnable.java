@@ -34,9 +34,12 @@ import java.io.InputStreamReader;
 import java.io.LineNumberReader;
 import java.io.OutputStream;
 import java.security.InvalidParameterException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -64,6 +67,18 @@ public class SyncthingRunnable implements Runnable {
     private static final long SIGKILL_WAIT_MS = 3000;
     private static final long EXIT_POLL_STEP_MS = 100;
     private static final long ROOT_IO_TIMEOUT_MS = 5000;
+    static final int DEFAULT_MAX_RESTARTS = 3;
+    static final long DEFAULT_RESTART_WINDOW_MS = 300_000L;
+
+    private static final RestartRateLimiter sMainRestartLimiter = new RestartRateLimiter();
+
+    static RestartRateLimiter getMainRestartLimiter() {
+        return sMainRestartLimiter;
+    }
+
+    interface OnMainProcessExitListener {
+        void onMainProcessExit(SyncthingRunnable source, int exitCode);
+    }
 
     private final Object mProcessLock = new Object();
     private Process mProcess;
@@ -72,6 +87,8 @@ public class SyncthingRunnable implements Runnable {
     private int mLaunchGeneration;
 
     private final Context mContext;
+    private final Command mCommandType;
+    private final OnMainProcessExitListener mMainExitListener;
     private final File mSyncthingBinary;
     private String[] mCommand;
     private final File mLogFile;
@@ -84,7 +101,54 @@ public class SyncthingRunnable implements Runnable {
         generate,           // Generate keys, a config file and immediately exit.
         main,               // Run the main Syncthing application.
         resetdatabase,      // Reset Syncthing's database
-        resetdeltas,        // Reset Syncthing's delta indexes
+    }
+
+    enum ExitAction {
+        STOP,
+        RESTART,
+        NO_RESTART,
+        CRASH,
+    }
+
+    static final class RestartRateLimiter {
+        private final int mMaxRestarts;
+        private final long mWindowMs;
+        private final Deque<Long> mRestartTimestamps = new ArrayDeque<>();
+
+        RestartRateLimiter() {
+            this(DEFAULT_MAX_RESTARTS, DEFAULT_RESTART_WINDOW_MS);
+        }
+
+        RestartRateLimiter(int maxRestarts, long windowMs) {
+            if (maxRestarts < 0) {
+                throw new IllegalArgumentException("maxRestarts must be >= 0");
+            }
+            if (windowMs <= 0) {
+                throw new IllegalArgumentException("windowMs must be > 0");
+            }
+            mMaxRestarts = maxRestarts;
+            mWindowMs = windowMs;
+        }
+
+        synchronized boolean allowRestart(long nowMs) {
+            while (!mRestartTimestamps.isEmpty()) {
+                Long oldest = mRestartTimestamps.peekFirst();
+                if (oldest != null && nowMs - oldest > mWindowMs) {
+                    mRestartTimestamps.removeFirst();
+                } else {
+                    break;
+                }
+            }
+            if (mRestartTimestamps.size() >= mMaxRestarts) {
+                return false;
+            }
+            mRestartTimestamps.addLast(nowMs);
+            return true;
+        }
+
+        synchronized void reset() {
+            mRestartTimestamps.clear();
+        }
     }
 
     static final class VerifiedProcess {
@@ -99,38 +163,110 @@ public class SyncthingRunnable implements Runnable {
         }
     }
 
+    static String[] buildCommandArgs(String binaryPath, String homePath, Command command, boolean resetDeltaIdxs) {
+        if (command == null) {
+            throw new InvalidParameterException("Unknown command option");
+        }
+        if (resetDeltaIdxs && command != Command.main) {
+            throw new InvalidParameterException("resetDeltaIdxs is only supported for Command.main");
+        }
+        switch (command) {
+            case deviceid:
+                return new String[]{ binaryPath, "device-id", "--home", homePath };
+            case generate:
+                return new String[]{ binaryPath, "generate", "--home", homePath };
+            case main:
+                if (resetDeltaIdxs) {
+                    return new String[]{
+                            binaryPath, "serve", "--home", homePath, "--no-browser", "--debug-reset-delta-idxs"
+                    };
+                }
+                return new String[]{ binaryPath, "serve", "--home", homePath, "--no-browser" };
+            case resetdatabase:
+                return new String[]{ binaryPath, "debug", "reset-database", "--home", homePath };
+            default:
+                throw new InvalidParameterException("Unknown command option");
+        }
+    }
+
+    static String joinSttraceFacilities(Collection<String> facilities) {
+        if (facilities == null || facilities.isEmpty()) {
+            return "";
+        }
+        List<String> normalized = new ArrayList<>();
+        for (String facility : facilities) {
+            if (facility == null) {
+                continue;
+            }
+            String trimmed = facility.trim();
+            if (!trimmed.isEmpty()) {
+                normalized.add(trimmed);
+            }
+        }
+        Collections.sort(normalized);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < normalized.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(normalized.get(i));
+        }
+        return sb.toString();
+    }
+
+    static ExitAction classifyExitCode(int exitCode) {
+        switch (exitCode) {
+            case 0:
+            case 137:
+                return ExitAction.STOP;
+            case 3:
+                return ExitAction.RESTART;
+            case 5:
+                return ExitAction.NO_RESTART;
+            case 1:
+            default:
+                return ExitAction.CRASH;
+        }
+    }
+
     /**
      * Constructs instance.
      *
      * @param command Which type of Syncthing command to execute.
      */
     public SyncthingRunnable(Context context, Command command) {
+        this(context, command, false);
+    }
+
+    /**
+     * Constructs instance with optional one-shot delta index reset for {@link Command#main}.
+     *
+     * @param command Which type of Syncthing command to execute.
+     * @param resetDeltaIdxs If true (only valid for {@link Command#main}), pass --debug-reset-delta-idxs.
+     */
+    public SyncthingRunnable(Context context, Command command, boolean resetDeltaIdxs) {
+        this(context, command, resetDeltaIdxs, null);
+    }
+
+    SyncthingRunnable(
+            Context context,
+            Command command,
+            boolean resetDeltaIdxs,
+            OnMainProcessExitListener mainExitListener) {
         ((SyncthingApp) context.getApplicationContext()).component().inject(this);
         mContext = context;
+        mCommandType = command;
+        mMainExitListener = mainExitListener;
         mSyncthingBinary = Constants.getSyncthingBinary(mContext);
         mLogFile = Constants.getLogFile(mContext);
 
         // Get preferences relevant to starting syncthing core.
         mUseRoot = isRootModeEnabled(mPreferences);
-        switch (command) {
-            case deviceid:
-                mCommand = new String[]{ mSyncthingBinary.getPath(), "-home", mContext.getFilesDir().toString(), "--device-id" };
-                break;
-            case generate:
-                mCommand = new String[]{ mSyncthingBinary.getPath(), "-generate", mContext.getFilesDir().toString(), "-logflags=0" };
-                break;
-            case main:
-                mCommand = new String[]{ mSyncthingBinary.getPath(), "-home", mContext.getFilesDir().toString(), "-no-browser", "-logflags=0" };
-                break;
-            case resetdatabase:
-                mCommand = new String[]{ mSyncthingBinary.getPath(), "-home", mContext.getFilesDir().toString(), "-reset-database", "-logflags=0" };
-                break;
-            case resetdeltas:
-                mCommand = new String[]{ mSyncthingBinary.getPath(), "-home", mContext.getFilesDir().toString(), "-reset-deltas", "-logflags=0" };
-                break;
-            default:
-                throw new InvalidParameterException("Unknown command option");
-        }
+        mCommand = buildCommandArgs(
+                mSyncthingBinary.getPath(),
+                mContext.getFilesDir().toString(),
+                command,
+                resetDeltaIdxs);
     }
 
     private static boolean isRootModeEnabled(SharedPreferences preferences) {
@@ -170,6 +306,8 @@ public class SyncthingRunnable implements Runnable {
         PowerManager.WakeLock wakeLock = useWakeLock()
                 ? pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, mContext.getString(R.string.app_name) + ":" + TAG)
                 : null;
+        boolean notifyMainExit = false;
+        int mainExitCode = 1;
         try {
             if (wakeLock != null)
                 wakeLock.acquire();
@@ -239,26 +377,57 @@ public class SyncthingRunnable implements Runnable {
                 return capturedStdOut;
             }
 
-            switch (ret) {
-                case 0:
-                case 137:
-                    // Syncthing was shut down (via API or SIGKILL), do nothing.
-                    break;
-                case 1:
-                    Log.w(TAG, "Another Syncthing instance is already running, requesting restart via SyncthingService intent");
-                    //fallthrough
-                case 3:
-                    // Restart was requested via Rest API call.
-                    Log.i(TAG, "Restarting syncthing");
-                    mContext.startService(new Intent(mContext, SyncthingService.class)
-                            .setAction(SyncthingService.ACTION_RESTART));
-                    break;
-                default:
-                    Log.w(TAG, "Syncthing has crashed (exit code " + ret + ")");
-                    mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, false);
+            if (mCommandType != Command.main) {
+                if (ret != 0) {
+                    Log.w(TAG, "Syncthing command " + mCommandType + " exited with code " + ret);
+                }
+                return capturedStdOut;
+            }
+
+            if (mMainExitListener != null) {
+                notifyMainExit = true;
+                mainExitCode = ret;
+            } else {
+                switch (classifyExitCode(ret)) {
+                    case STOP:
+                        // Syncthing was shut down (via API or SIGKILL), do nothing.
+                        break;
+                    case NO_RESTART:
+                        // Syncthing exited with ExitNoRestart (5); do not restart or crash-loop.
+                        Log.w(TAG, "Syncthing requested no restart (exit code " + ret + ")");
+                        break;
+                    case RESTART:
+                        // Restart was requested via Rest API call (exit code 3).
+                        if (sMainRestartLimiter.allowRestart(SystemClock.elapsedRealtime())) {
+                            Log.i(TAG, "Restarting syncthing");
+                            mContext.startService(new Intent(mContext, SyncthingService.class)
+                                    .setAction(SyncthingService.ACTION_RESTART));
+                        } else {
+                            Log.e(TAG, "Syncthing restart rate limit exceeded; showing crash notification");
+                            mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, true);
+                        }
+                        break;
+                    case CRASH:
+                    default:
+                        Log.w(TAG, "Syncthing has crashed (exit code " + ret + ")");
+                        mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, true);
+                        break;
+                }
             }
         } catch (IOException | InterruptedException e) {
             Log.e(TAG, "Failed to execute syncthing binary or read output", e);
+            boolean wasStopped;
+            synchronized (mProcessLock) {
+                wasStopped = mStopRequested;
+            }
+            if (!wasStopped && mCommandType == Command.main) {
+                if (mMainExitListener != null) {
+                    notifyMainExit = true;
+                    mainExitCode = 1;
+                } else {
+                    mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, true);
+                }
+            }
         } finally {
             synchronized (mProcessLock) {
                 if (mProcess == process) {
@@ -269,6 +438,9 @@ public class SyncthingRunnable implements Runnable {
                 wakeLock.release();
             if (process != null)
                 destroyManagedProcess(process, false);
+        }
+        if (notifyMainExit && mMainExitListener != null) {
+            mMainExitListener.onMainProcessExit(this, mainExitCode);
         }
         return capturedStdOut;
     }
@@ -1243,16 +1415,13 @@ public class SyncthingRunnable implements Runnable {
         HashMap<String, String> targetEnv = new HashMap<>();
         // Set home directory to data folder for web GUI folder picker.
         targetEnv.put("HOME", Environment.getExternalStorageDirectory().getAbsolutePath());
-        targetEnv.put("STTRACE", TextUtils.join(" ",
+        targetEnv.put("STTRACE", joinSttraceFacilities(
                         mPreferences.getStringSet(Constants.PREF_DEBUG_FACILITIES_ENABLED, new HashSet<>())));
         File externalFilesDir = mContext.getExternalFilesDir(null);
         if (externalFilesDir != null)
             targetEnv.put("STGUIASSETS", externalFilesDir.getAbsolutePath() + "/gui");
         targetEnv.put("STMONITORED", "1");
         targetEnv.put("STNOUPGRADE", "1");
-        // Disable hash benchmark for faster startup.
-        // https://github.com/syncthing/syncthing/issues/4348
-        targetEnv.put("STHASHING", "minio");
         if (mPreferences.getBoolean(Constants.PREF_USE_TOR, false)) {
             targetEnv.put("all_proxy", "socks5://localhost:9050");
             targetEnv.put("ALL_PROXY_NO_FALLBACK", "1");
@@ -1268,8 +1437,6 @@ public class SyncthingRunnable implements Runnable {
                 targetEnv.put("https_proxy", httpProxyAddress);
             }
         }
-        if (mPreferences.getBoolean("use_legacy_hashing", false))
-            targetEnv.put("STHASHING", "standard");
         putCustomEnvironmentVariables(targetEnv, mPreferences);
         return targetEnv;
     }

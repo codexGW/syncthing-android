@@ -19,7 +19,7 @@ public class Folder {
     public String path;
     public String type = Constants.FOLDER_TYPE_SEND_RECEIVE;
     public boolean fsWatcherEnabled = true;
-    public int fsWatcherDelayS = 10;
+    public double fsWatcherDelayS = 10;
     private List<Folder.Device> devices = new ArrayList<>();
     public int rescanIntervalS;
     public final boolean ignorePerms = true;
@@ -43,8 +43,69 @@ public class Folder {
     public String invalid;
 
     public static class Versioning implements Serializable {
+        /** Syncthing core default from {@code lib/versioner/simple.go}. */
+        public static final int DEFAULT_SIMPLE_KEEP = 5;
+        /** Syncthing core default (~1 year) from {@code lib/versioner/staggered.go}. */
+        public static final long DEFAULT_STAGGERED_MAX_AGE_SECONDS = 31536000L;
+        /** Syncthing core default from {@code lib/versioner/trashcan.go}. */
+        public static final int DEFAULT_TRASHCAN_CLEANOUT_DAYS = 0;
+
         public String type;
         public Map<String, String> params = new HashMap<>();
+
+        private static boolean isSignedAsciiDecimal(String s) {
+            if (s == null || s.isEmpty()) {
+                return false;
+            }
+            int i = 0;
+            char first = s.charAt(0);
+            if (first == '+' || first == '-') {
+                if (s.length() == 1) {
+                    return false;
+                }
+                i = 1;
+            }
+            for (; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public static int parseSimpleKeep(String raw) {
+            if (!isSignedAsciiDecimal(raw)) {
+                return DEFAULT_SIMPLE_KEEP;
+            }
+            try {
+                return Integer.parseInt(raw);
+            } catch (NumberFormatException e) {
+                return DEFAULT_SIMPLE_KEEP;
+            }
+        }
+
+        public static long parseStaggeredMaxAgeSeconds(String raw) {
+            if (!isSignedAsciiDecimal(raw)) {
+                return DEFAULT_STAGGERED_MAX_AGE_SECONDS;
+            }
+            try {
+                return Long.parseLong(raw);
+            } catch (NumberFormatException e) {
+                return DEFAULT_STAGGERED_MAX_AGE_SECONDS;
+            }
+        }
+
+        public static int parseTrashcanCleanoutDays(String raw) {
+            if (!isSignedAsciiDecimal(raw)) {
+                return DEFAULT_TRASHCAN_CLEANOUT_DAYS;
+            }
+            try {
+                return Integer.parseInt(raw);
+            } catch (NumberFormatException e) {
+                return DEFAULT_TRASHCAN_CLEANOUT_DAYS;
+            }
+        }
     }
 
     public static class MinDiskFree {

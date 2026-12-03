@@ -9,6 +9,7 @@ import android.view.ViewGroup;
 
 import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.fragments.NumberPickerFragment;
+import com.nutomic.syncthingandroid.model.Folder;
 
 /**
  * Contains the configuration options for simple file versioning.
@@ -30,7 +31,7 @@ public class SimpleVersioningFragment extends Fragment {
 
     private void fillArguments() {
         if (missingParameters()){
-            mArguments.putString("keep", "5");
+            mArguments.putString("keep", String.valueOf(Folder.Versioning.DEFAULT_SIMPLE_KEEP));
         }
     }
 
@@ -41,7 +42,8 @@ public class SimpleVersioningFragment extends Fragment {
     //a NumberPickerFragment is nested in the fragment_simple_versioning layout, the values for it are update below.
     private void updateNumberPicker() {
         NumberPickerFragment numberPicker = (NumberPickerFragment) getChildFragmentManager().findFragmentByTag("numberpicker_simple_versioning");
-        numberPicker.updateNumberPicker(100000, 1, getKeepVersions());
+        int keep = Math.max(1, getKeepVersions());
+        numberPicker.updateNumberPicker(Math.max(100000, keep), 1, keep);
         numberPicker.setOnValueChangedLisenter((picker, oldVal, newVal) -> updateKeepVersions((String.valueOf(newVal))));
     }
 
@@ -50,7 +52,7 @@ public class SimpleVersioningFragment extends Fragment {
     }
 
     private int getKeepVersions() {
-         return Integer.valueOf(mArguments.getString("keep"));
+        return Folder.Versioning.parseSimpleKeep(mArguments.getString("keep"));
     }
 
 }

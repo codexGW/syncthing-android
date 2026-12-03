@@ -39,11 +39,6 @@ import com.nutomic.syncthingandroid.SyncthingApp;
 import com.nutomic.syncthingandroid.databinding.ActivityFirstStartBinding;
 import com.nutomic.syncthingandroid.service.Constants;
 import com.nutomic.syncthingandroid.util.PermissionUtil;
-import com.nutomic.syncthingandroid.util.Util;
-
-import java.io.File;
-
-import org.apache.commons.io.FileUtils;
 
 import javax.inject.Inject;
 
@@ -198,29 +193,15 @@ public class FirstStartActivity extends Activity {
 
 
     private boolean upgradedToApiLevel30() {
-        if (mPreferences.getBoolean(Constants.PREF_UPGRADED_TO_API_LEVEL_30, false)) {
-            return true;
-        }
-        if (isFirstStart()) {
+        if (!mPreferences.getBoolean(Constants.PREF_UPGRADED_TO_API_LEVEL_30, false)) {
             mPreferences.edit().putBoolean(Constants.PREF_UPGRADED_TO_API_LEVEL_30, true).apply();
-            return true;
         }
-        return false;
+        return true;
     }
 
     private void upgradeToApiLevel30() {
-        File dbDir = new File(this.getFilesDir(), "index-v0.14.0.db");
-        if (dbDir.exists()) {
-            try {
-                FileUtils.deleteQuietly(dbDir);
-            } catch (Throwable e) {
-                Log.w(TAG, "Deleting database with FileUtils failed", e);
-                Util.runShellCommand("rm -r " + dbDir.getAbsolutePath(), false);
-                if (dbDir.exists()) {
-                    throw new RuntimeException("Failed to delete existing database");
-                }
-            }
-        }
+        // Never delete any existing Syncthing database (legacy index-v0.14.0.db or v2 index-v2)
+        // during onboarding; record the migration flag cleanly instead.
         mPreferences.edit().putBoolean(Constants.PREF_UPGRADED_TO_API_LEVEL_30, true).apply();
     }
 
