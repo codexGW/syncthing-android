@@ -1,7 +1,5 @@
 package com.nutomic.syncthingandroid.model;
 
-import android.text.TextUtils;
-
 import java.util.List;
 
 public class Device {
@@ -18,8 +16,12 @@ public class Device {
      * Returns the device name, or the first characters of the ID if the name is empty.
      */
     public String getDisplayName() {
-        return (TextUtils.isEmpty(name))
-                ? deviceID.substring(0, 7)
-                : name;
+        if (name != null && !name.isEmpty()) {
+            return name;
+        }
+        if (deviceID == null) {
+            return "";
+        }
+        return deviceID.substring(0, Math.min(7, deviceID.length()));
     }
 }

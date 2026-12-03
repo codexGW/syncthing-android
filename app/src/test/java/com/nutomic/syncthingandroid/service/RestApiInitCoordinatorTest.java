@@ -1,6 +1,9 @@
 package com.nutomic.syncthingandroid.service;
 
 import com.nutomic.syncthingandroid.model.Config;
+import com.nutomic.syncthingandroid.model.Device;
+import com.nutomic.syncthingandroid.model.IgnoredFolder;
+import com.nutomic.syncthingandroid.model.RemoteIgnoredDevice;
 import com.nutomic.syncthingandroid.model.SystemInfo;
 
 import org.junit.Test;
@@ -23,7 +26,9 @@ public class RestApiInitCoordinatorTest {
     private static final String VALID_VERSION = "{\"version\":\"v2.1.7\"}";
     private static final String VALID_CONFIG = "{"
             + "\"version\":37,"
-            + "\"folders\":[{\"id\":\"default\",\"label\":\"Default\",\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\"}]}],"
+            + "\"folders\":[{\"id\":\"default\",\"label\":\"Default\",\"type\":\"sendreceive\","
+            + "\"versioning\":{\"type\":\"\",\"params\":{}},"
+            + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\"}]}],"
             + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\",\"addresses\":[\"dynamic\"],\"ignoredFolders\":[]}],"
             + "\"gui\":{\"enabled\":true,\"address\":\"127.0.0.1:8384\"},"
             + "\"options\":{\"urAccepted\":-1,\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
@@ -349,8 +354,108 @@ public class RestApiInitCoordinatorTest {
         assertNull(RestApiInitCoordinator.parseConfig(CONFIG_MISSING_LOCAL_DEVICE, LOCAL_ID));
         assertNotNull(RestApiInitCoordinator.parseConfig(VALID_CONFIG, LOCAL_ID));
 
+        // Folder missing versioning or with null versioning / invalid staggered maxAge rejected on startup and reload
+        String folderMissingVersioning = "{"
+                + "\"version\":37,"
+                + "\"folders\":[{\"id\":\"default\",\"type\":\"sendreceive\",\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\"}]}],"
+                + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"}],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+        assertNull(RestApiInitCoordinator.parseConfig(folderMissingVersioning));
+        assertNull(RestApiInitCoordinator.parseConfig(folderMissingVersioning, LOCAL_ID));
+
+        String folderNullVersioning = "{"
+                + "\"version\":37,"
+                + "\"folders\":[{\"id\":\"default\",\"type\":\"sendreceive\",\"versioning\":null,\"devices\":[]}],"
+                + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"}],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+        assertNull(RestApiInitCoordinator.parseConfig(folderNullVersioning));
+        assertNull(RestApiInitCoordinator.parseConfig(folderNullVersioning, LOCAL_ID));
+
+        String folderBadStaggered = "{"
+                + "\"version\":37,"
+                + "\"folders\":[{\"id\":\"default\",\"type\":\"sendreceive\","
+                + "\"versioning\":{\"type\":\"staggered\",\"params\":{\"maxAge\":\"notanumber\"}},\"devices\":[]}],"
+                + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"}],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+        assertNull(RestApiInitCoordinator.parseConfig(folderBadStaggered));
+        assertNull(RestApiInitCoordinator.parseConfig(folderBadStaggered, LOCAL_ID));
+
+        // Unnamed peer with 1-character deviceID alongside valid local device rejected on startup and reload
+        String shortPeerDeviceId = "{"
+                + "\"version\":37,"
+                + "\"folders\":[],"
+                + "\"devices\":["
+                + "{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"},"
+                + "{\"deviceID\":\"X\",\"name\":\"\"}"
+                + "],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+        assertNull(RestApiInitCoordinator.parseConfig(shortPeerDeviceId));
+        assertNull(RestApiInitCoordinator.parseConfig(shortPeerDeviceId, LOCAL_ID));
+
         assertNull(RestApiInitCoordinator.parseSystemInfo("{\"myID\":\"\"}"));
+        assertNull(RestApiInitCoordinator.parseSystemInfo("{\"myID\":\"SHORT\"}"));
         assertNull(RestApiInitCoordinator.parseSystemInfo("{myID:ABC}"));
         assertNull(RestApiInitCoordinator.parseSystemInfo("{\"myID\":\"" + LOCAL_ID + "\",\"flag\":TRUE}"));
+    }
+
+    @Test
+    public void startupRejectsFolderWithoutVersioningAndShortPeerDeviceId() {
+        QueuedTransport transport = new QueuedTransport();
+        RecordingScheduler scheduler = new RecordingScheduler();
+        RecordingListener listener = new RecordingListener();
+        RestApiInitCoordinator coordinator = new RestApiInitCoordinator(transport, scheduler, listener, 1, 50L);
+
+        String missingVersioning = "{"
+                + "\"version\":37,"
+                + "\"folders\":[{\"id\":\"default\",\"type\":\"sendreceive\",\"devices\":[]}],"
+                + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"}],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+        String shortPeer = "{"
+                + "\"version\":37,"
+                + "\"folders\":[],"
+                + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\"},{\"deviceID\":\"A\",\"name\":\"\"}],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+
+        coordinator.start();
+        transport.versionCallbacks.get(0).onResponse(VALID_VERSION);
+        transport.statusCallbacks.get(0).onResponse(VALID_STATUS);
+        transport.configCallbacks.get(0).onResponse(missingVersioning);
+        assertEquals(0, listener.successCount);
+        assertEquals(0, listener.failureCount);
+
+        scheduler.runNext();
+        transport.configCallbacks.get(1).onResponse(shortPeer);
+        assertEquals(0, listener.successCount);
+        assertEquals(1, listener.failureCount);
+    }
+
+    @Test
+    public void modelDisplayHelpersDoNotThrowOnShortIds() {
+        Device d = new Device();
+        d.deviceID = "A";
+        d.name = "";
+        assertEquals("A", d.getDisplayName());
+
+        RemoteIgnoredDevice rid = new RemoteIgnoredDevice();
+        rid.deviceID = "B";
+        rid.name = "";
+        assertEquals("B", rid.getDisplayName());
+
+        IgnoredFolder ig = new IgnoredFolder();
+        ig.id = "docs";
+        ig.label = "";
+        assertEquals("docs", ig.getDisplayLabel());
     }
 }

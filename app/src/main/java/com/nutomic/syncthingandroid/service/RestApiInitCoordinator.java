@@ -13,7 +13,9 @@ import com.nutomic.syncthingandroid.model.RemoteIgnoredDevice;
 import com.nutomic.syncthingandroid.model.SystemInfo;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Coordinates the three authenticated startup REST requests ({@code /rest/system/version},
@@ -26,6 +28,7 @@ final class RestApiInitCoordinator {
 
     static final int DEFAULT_MAX_RETRIES = 5;
     static final long DEFAULT_INITIAL_BACKOFF_MS = 250L;
+    static final int MIN_DEVICE_ID_LENGTH = 7;
 
     interface Cancellable {
         Cancellable NO_OP = () -> {};
@@ -173,7 +176,7 @@ final class RestApiInitCoordinator {
                 return false;
             }
             JsonObject dev = el.getAsJsonObject();
-            if (!isNonEmptyString(dev.get("deviceID"))) {
+            if (!isValidDeviceId(dev.get("deviceID"))) {
                 return false;
             }
             if (dev.has("addresses") && !dev.get("addresses").isJsonNull()) {
@@ -202,13 +205,19 @@ final class RestApiInitCoordinator {
             if (!isNonEmptyString(folder.get("id"))) {
                 return false;
             }
+            if (folder.has("type") && !isNonEmptyString(folder.get("type"))) {
+                return false;
+            }
+            if (!validateRawFolderVersioning(folder.get("versioning"))) {
+                return false;
+            }
             if (folder.has("devices")) {
                 JsonElement folderDevicesEl = folder.get("devices");
                 if (folderDevicesEl == null || !folderDevicesEl.isJsonArray()) {
                     return false;
                 }
                 for (JsonElement fd : folderDevicesEl.getAsJsonArray()) {
-                    if (fd == null || !fd.isJsonObject() || !isNonEmptyString(fd.getAsJsonObject().get("deviceID"))) {
+                    if (fd == null || !fd.isJsonObject() || !isValidDeviceId(fd.getAsJsonObject().get("deviceID"))) {
                         return false;
                     }
                 }
@@ -232,7 +241,29 @@ final class RestApiInitCoordinator {
                 return false;
             }
             for (JsonElement item : ignoredEl.getAsJsonArray()) {
-                if (item == null || !item.isJsonObject() || !isNonEmptyString(item.getAsJsonObject().get("deviceID"))) {
+                if (item == null || !item.isJsonObject() || !isValidDeviceId(item.getAsJsonObject().get("deviceID"))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean validateRawFolderVersioning(JsonElement versioningEl) {
+        if (versioningEl == null || !versioningEl.isJsonObject()) {
+            return false;
+        }
+        JsonObject versioning = versioningEl.getAsJsonObject();
+        if (versioning.has("type") && !versioning.get("type").isJsonNull() && !isString(versioning.get("type"))) {
+            return false;
+        }
+        if (versioning.has("params") && !versioning.get("params").isJsonNull()) {
+            JsonElement paramsEl = versioning.get("params");
+            if (!paramsEl.isJsonObject()) {
+                return false;
+            }
+            for (Map.Entry<String, JsonElement> entry : paramsEl.getAsJsonObject().entrySet()) {
+                if (!isString(entry.getValue())) {
                     return false;
                 }
             }
@@ -262,7 +293,7 @@ final class RestApiInitCoordinator {
             }
         }
         for (Device d : cfg.devices) {
-            if (d == null || d.deviceID == null || d.deviceID.trim().isEmpty()) {
+            if (d == null || !isValidDeviceIdString(d.deviceID)) {
                 return false;
             }
             if (d.ignoredFolders == null) {
@@ -279,15 +310,34 @@ final class RestApiInitCoordinator {
             }
         }
         for (Folder f : cfg.folders) {
-            if (f == null || f.id == null || f.id.trim().isEmpty()) {
+            if (f == null || f.id == null || f.id.trim().isEmpty()
+                    || f.type == null || f.type.trim().isEmpty()
+                    || f.versioning == null) {
                 return false;
+            }
+            if (f.versioning.type == null) {
+                f.versioning.type = "";
+            }
+            if (f.versioning.params == null) {
+                f.versioning.params = new HashMap<>();
+            }
+            if ("staggered".equals(f.versioning.type)) {
+                String maxAge = f.versioning.params.get("maxAge");
+                if (maxAge == null) {
+                    return false;
+                }
+                try {
+                    Long.valueOf(maxAge);
+                } catch (NumberFormatException e) {
+                    return false;
+                }
             }
         }
         if (cfg.remoteIgnoredDevices == null) {
             cfg.remoteIgnoredDevices = new ArrayList<>();
         } else {
             for (RemoteIgnoredDevice ignored : cfg.remoteIgnoredDevices) {
-                if (ignored == null || ignored.deviceID == null || ignored.deviceID.trim().isEmpty()) {
+                if (ignored == null || !isValidDeviceIdString(ignored.deviceID)) {
                     return false;
                 }
             }
@@ -301,6 +351,14 @@ final class RestApiInitCoordinator {
 
     private static boolean isNonEmptyString(JsonElement el) {
         return isString(el) && !el.getAsString().trim().isEmpty();
+    }
+
+    private static boolean isValidDeviceIdString(String id) {
+        return id != null && id.length() >= MIN_DEVICE_ID_LENGTH && id.equals(id.trim());
+    }
+
+    private static boolean isValidDeviceId(JsonElement el) {
+        return isString(el) && isValidDeviceIdString(el.getAsString());
     }
 
     private static boolean isStringArray(JsonElement el) {
@@ -320,12 +378,12 @@ final class RestApiInitCoordinator {
         if (obj == null) {
             return null;
         }
-        if (!isNonEmptyString(obj.get("myID"))) {
+        if (!isValidDeviceId(obj.get("myID"))) {
             return null;
         }
         try {
             SystemInfo info = new Gson().fromJson(obj, SystemInfo.class);
-            if (info == null || info.myID == null || info.myID.trim().isEmpty()) {
+            if (info == null || !isValidDeviceIdString(info.myID)) {
                 return null;
             }
             return info;

@@ -27,6 +27,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.inject.Inject;
@@ -355,19 +356,36 @@ public class SyncthingService extends Service {
             }
         }
 
-        // Safety check: Log warning if a previously launched startup task did not finish properly.
-        if (startupTaskIsRunning()) {
-            Log.w(TAG, "launchStartupTask: StartupTask is still running. Skipped starting it twice.");
-            return;
+        // Safety check: Never overlap a replacement StartupTask while a previous worker
+        // is still inside ConfigXml; keep the replacement pending until exit is confirmed.
+        if (startupTaskIsRunning() || mLifecycle.isWorkerActive()) {
+            Log.w(TAG, "launchStartupTask: Previous StartupTask worker is still active; deferring launch.");
+            if (mLifecycle.runOrDeferAfterWorkerExit(() -> launchStartupTask(resetDeltaIdxs))) {
+                // Worker exited concurrently between checks; proceed below.
+            } else {
+                return;
+            }
         }
         long generation = mLifecycle.beginStartup(resetDeltaIdxs);
+        if (generation == 0L) {
+            Log.w(TAG, "launchStartupTask: Startup worker gate busy; deferring launch.");
+            mLifecycle.runOrDeferAfterWorkerExit(() -> launchStartupTask(resetDeltaIdxs));
+            return;
+        }
         onServiceStateChange(State.STARTING);
         mStartupTask = new StartupTask(this, generation);
-        mStartupTask.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+        try {
+            mStartupTask.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
+        } catch (RuntimeException e) {
+            mStartupTask = null;
+            mLifecycle.onWorkerExited(generation);
+            throw e;
+        }
     }
 
     private boolean startupTaskIsRunning() {
-        return mStartupTask != null && mStartupTask.getStatus() == AsyncTask.Status.RUNNING;
+        return mStartupTask != null
+                && (mStartupTask.getStatus() == AsyncTask.Status.RUNNING || mStartupTask.isWorkerRunning());
     }
 
     private static final class StartupResult {
@@ -383,28 +401,61 @@ public class SyncthingService extends Service {
     /**
      * Sets up the initial configuration, and updates the config when coming from an old
      * version. Keeps the loaded {@link ConfigXml} and any error task-local so a cancelled
-     * or superseded worker thread can never mutate service state or overwrite a replacement.
+     * or superseded worker thread can never mutate service state or overwrite a replacement,
+     * and reports confirmed background exit so replacements never overlap config writes.
      */
     private static class StartupTask extends AsyncTask<Void, Void, StartupResult> {
+        private static final int STATE_PENDING = 0;
+        private static final int STATE_RUNNING = 1;
+        private static final int STATE_SKIPPED = 2;
+        private static final int STATE_FINISHED = 3;
+
         private final WeakReference<SyncthingService> refSyncthingService;
         private final long mGeneration;
         private final CountDownLatch mBackgroundDone = new CountDownLatch(1);
+        private final AtomicInteger mRunState = new AtomicInteger(STATE_PENDING);
 
         StartupTask(SyncthingService context, long generation) {
             refSyncthingService = new WeakReference<>(context);
             mGeneration = generation;
         }
 
-        void awaitBackgroundExit(long timeoutMs) {
+        long getGeneration() {
+            return mGeneration;
+        }
+
+        boolean isWorkerRunning() {
+            return mRunState.get() == STATE_RUNNING;
+        }
+
+        /**
+         * Cancels the task and waits up to {@code timeoutMs} for confirmed background exit.
+         * Returns {@code true} only if {@code doInBackground} either never started or has
+         * completely exited its {@code finally} block; returns {@code false} if the worker
+         * is still unwinding past the timeout.
+         */
+        boolean cancelAndAwaitExit(long timeoutMs) {
+            cancel(true);
+            if (mRunState.compareAndSet(STATE_PENDING, STATE_SKIPPED)) {
+                mBackgroundDone.countDown();
+                return true;
+            }
+            if (mRunState.get() == STATE_SKIPPED || mRunState.get() == STATE_FINISHED) {
+                return true;
+            }
             try {
-                mBackgroundDone.await(timeoutMs, TimeUnit.MILLISECONDS);
+                return mBackgroundDone.await(timeoutMs, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                return mRunState.get() == STATE_FINISHED;
             }
         }
 
         @Override
         protected StartupResult doInBackground(Void... voids) {
+            if (!mRunState.compareAndSet(STATE_PENDING, STATE_RUNNING)) {
+                return null;
+            }
             try {
                 SyncthingService syncthingService = refSyncthingService.get();
                 if (syncthingService == null || isCancelled()) {
@@ -421,7 +472,12 @@ public class SyncthingService extends Service {
                     return new StartupResult(null, e);
                 }
             } finally {
+                mRunState.set(STATE_FINISHED);
                 mBackgroundDone.countDown();
+                SyncthingService syncthingService = refSyncthingService.get();
+                if (syncthingService != null) {
+                    syncthingService.mMainHandler.post(() -> syncthingService.onStartupWorkerExited(mGeneration));
+                }
             }
         }
 
@@ -448,6 +504,17 @@ public class SyncthingService extends Service {
         }
     }
 
+    private void onStartupWorkerExited(final long generation) {
+        if (mStartupTask != null && mStartupTask.getGeneration() == generation) {
+            mStartupTask = null;
+        }
+        Runnable pending = mLifecycle.onWorkerExited(generation);
+        if (pending != null && !mDestroyed && !mDestroyScheduled) {
+            Log.i(TAG, "Previous StartupTask worker exited; running deferred post-shutdown action");
+            pending.run();
+        }
+    }
+
     private void onStartupTaskCancelled(final long generation) {
         mLifecycle.onStartupTaskCancelled(generation);
         if (mDestroyScheduled && mLifecycle.isCurrentGeneration(generation)) {
@@ -461,6 +528,7 @@ public class SyncthingService extends Service {
      * Callback on {@link StartupTask#onPostExecute}, always running on the main thread.
      */
     private void onStartupTaskCompleteListener(final long generation, @Nullable StartupResult result) {
+        onStartupWorkerExited(generation);
         Boolean resetDeltaIdxsObj = mLifecycle.consumeStartupTaskCompletion(generation);
         if (resetDeltaIdxsObj == null) {
             Log.v(TAG, "onStartupTaskCompleteListener: Ignoring superseded StartupTask generation " + generation);
@@ -706,6 +774,7 @@ public class SyncthingService extends Service {
     private void shutdown(State newState, SyncthingRunnable.OnSyncthingKilled onKilledListener) {
         Log.i(TAG, "Shutting down background service");
         mLifecycle.invalidateCurrentGeneration();
+        mLifecycle.clearPendingPostWorkerAction();
         synchronized(mStateLock) {
             onServiceStateChange(newState);
         }
@@ -764,23 +833,31 @@ public class SyncthingService extends Service {
                 Log.e(TAG, "Failed to confirm orphan Syncthing cleanup during shutdown");
             }
         }
-        if (startupTaskIsRunning()) {
+        if (mStartupTask != null) {
             StartupTask taskToCancel = mStartupTask;
-            mStartupTask = null;
-            taskToCancel.cancel(true);
-            Log.v(TAG, "Waiting for mStartupTask to finish after cancelling ...");
-            try {
-                taskToCancel.get(2000, TimeUnit.MILLISECONDS);
-            } catch (Exception e) { }
-            taskToCancel.awaitBackgroundExit(2000);
+            Log.v(TAG, "Waiting for mStartupTask worker to exit after cancelling ...");
+            boolean workerExited = taskToCancel.cancelAndAwaitExit(2000);
+            if (workerExited) {
+                mStartupTask = null;
+                mLifecycle.onWorkerExited(taskToCancel.getGeneration());
+            } else {
+                Log.w(TAG, "Previous StartupTask worker still unwinding past timeout; deferring replacement until exit");
+            }
         }
         if (!shutdownConfirmed) {
+            mLifecycle.clearPendingPostWorkerAction();
             synchronized(mStateLock) {
                 onServiceStateChange(State.ERROR);
             }
             return;
         }
-        onKilledListener.onKilled();
+        if (mLifecycle.runOrDeferAfterWorkerExit(() -> {
+            if (!mDestroyed && !mDestroyScheduled) {
+                onKilledListener.onKilled();
+            }
+        })) {
+            onKilledListener.onKilled();
+        }
     }
 
     public @Nullable RestApi getApi() {
