@@ -219,4 +219,96 @@ public class SyncthingServiceLifecycleTest {
         assertFalse(staleReplacementRan.get());
         assertFalse(coordinator.isWorkerActive());
     }
+
+    @Test
+    public void serviceRecreationDefersSecondStartupUntilDestroyedServiceWorkerExits() throws Exception {
+        StartupLifecycleCoordinator.WorkerGate sharedGate = new StartupLifecycleCoordinator.WorkerGate();
+        StartupLifecycleCoordinator service1 =
+                new StartupLifecycleCoordinator(new SyncthingRunnable.RestartRateLimiter(), sharedGate);
+        StartupLifecycleCoordinator service2 =
+                new StartupLifecycleCoordinator(new SyncthingRunnable.RestartRateLimiter(), sharedGate);
+
+        CountDownLatch service1EnteredConfigWrite = new CountDownLatch(1);
+        CountDownLatch releaseService1ConfigWrite = new CountDownLatch(1);
+        CountDownLatch service1WorkerExited = new CountDownLatch(1);
+        CountDownLatch service2WorkerCompleted = new CountDownLatch(1);
+
+        AtomicInteger activeWriters = new AtomicInteger(0);
+        AtomicBoolean overlapDetected = new AtomicBoolean(false);
+        AtomicBoolean service2Started = new AtomicBoolean(false);
+        AtomicReference<Runnable> deliveredToMain = new AtomicReference<>();
+
+        // Service 1 starts Worker 1 and acquires the shared process-wide gate.
+        long gen1 = service1.beginStartup(false);
+        assertTrue(gen1 > 0L);
+        long token1 = service1.getWorkerTokenForGeneration(gen1);
+        assertTrue(token1 > 0L);
+
+        Thread service1Worker = new Thread(() -> {
+            try {
+                if (activeWriters.incrementAndGet() > 1) {
+                    overlapDetected.set(true);
+                }
+                service1EnteredConfigWrite.countDown();
+                // Hold the simulated ConfigXml write past Service 1's onDestroy() and until
+                // Service 2 has already requested startup.
+                assertTrue(releaseService1ConfigWrite.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                activeWriters.decrementAndGet();
+                // Releases the shared gate directly (even if Service 1 was destroyed/GC'd).
+                deliveredToMain.set(sharedGate.onWorkerExited(token1));
+                service1WorkerExited.countDown();
+            }
+        });
+        service1Worker.start();
+        assertTrue(service1EnteredConfigWrite.await(5, TimeUnit.SECONDS));
+
+        // Service 1 is destroyed while Worker 1 is still inside ConfigXml past timeout.
+        service1.invalidateCurrentGeneration();
+        service1.clearPendingPostWorkerAction();
+        assertFalse(service1WorkerExited.await(50, TimeUnit.MILLISECONDS));
+        assertTrue(sharedGate.isWorkerActive());
+
+        // Android recreates SyncthingService (service2) on the same process-wide WorkerGate.
+        assertTrue(service2.isWorkerActive());
+        assertEquals(0L, service2.beginStartup(false));
+
+        Runnable service2DeferredLaunch = () -> {
+            service2Started.set(true);
+            long gen2 = service2.beginStartup(false);
+            assertTrue(gen2 > 0L);
+            if (activeWriters.incrementAndGet() > 1) {
+                overlapDetected.set(true);
+            }
+            activeWriters.decrementAndGet();
+            assertEquals(Boolean.FALSE, service2.consumeStartupTaskCompletion(gen2));
+            service2.onWorkerExited(gen2);
+            service2WorkerCompleted.countDown();
+        };
+        assertFalse(service2.runOrDeferAfterWorkerExit(service2DeferredLaunch));
+
+        // Clearing Service 1's pending actions later must never drop Service 2's pending launch.
+        service1.clearPendingPostWorkerAction();
+
+        // Service 2 must stay deferred while Service 1's worker is still writing ConfigXml.
+        assertFalse(service1WorkerExited.await(50, TimeUnit.MILLISECONDS));
+        assertFalse(service2Started.get());
+        assertFalse(overlapDetected.get());
+
+        // Release Service 1's worker; the shared gate delivers Service 2's deferred launch.
+        releaseService1ConfigWrite.countDown();
+        assertTrue(service1WorkerExited.await(5, TimeUnit.SECONDS));
+        assertFalse(sharedGate.isWorkerActive());
+
+        Runnable pending = deliveredToMain.get();
+        assertNotNull(pending);
+        pending.run();
+
+        assertTrue(service2WorkerCompleted.await(5, TimeUnit.SECONDS));
+        assertTrue(service2Started.get());
+        assertFalse(overlapDetected.get());
+        assertFalse(sharedGate.isWorkerActive());
+    }
 }

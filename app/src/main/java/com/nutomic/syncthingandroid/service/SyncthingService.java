@@ -146,11 +146,15 @@ public class SyncthingService extends Service {
      * send an update if we should run the binary after it got instantiated in
      * {@link onStartCommand}.
      */
+    private static final StartupLifecycleCoordinator.WorkerGate sStartupWorkerGate =
+            new StartupLifecycleCoordinator.WorkerGate();
+    private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
+
     private State mCurrentState = State.DISABLED;
     private AtomicReference<RunConditionCheckResult> mCurrentCheckResult = new AtomicReference<>(RunConditionCheckResult.SHOULD_RUN);
     private final StartupLifecycleCoordinator mLifecycle =
-            new StartupLifecycleCoordinator(SyncthingRunnable.getMainRestartLimiter());
-    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+            new StartupLifecycleCoordinator(SyncthingRunnable.getMainRestartLimiter(), sStartupWorkerGate);
+    private final Handler mMainHandler = sMainHandler;
 
     private ConfigXml mConfig;
     private @Nullable PollWebGuiAvailableTask mPollWebGuiAvailableTask = null;
@@ -356,29 +360,43 @@ public class SyncthingService extends Service {
             }
         }
 
-        // Safety check: Never overlap a replacement StartupTask while a previous worker
-        // is still inside ConfigXml; keep the replacement pending until exit is confirmed.
+        // Safety check: Never overlap a replacement StartupTask while any previous worker
+        // (from this or a destroyed service instance) is still inside ConfigXml; keep the
+        // replacement pending until exit is confirmed on the shared process-wide gate.
+        Runnable deferredLaunch = () -> {
+            if (!mDestroyed && !mDestroyScheduled && mLastDeterminedShouldRun) {
+                launchStartupTask(resetDeltaIdxs);
+            }
+        };
         if (startupTaskIsRunning() || mLifecycle.isWorkerActive()) {
             Log.w(TAG, "launchStartupTask: Previous StartupTask worker is still active; deferring launch.");
-            if (mLifecycle.runOrDeferAfterWorkerExit(() -> launchStartupTask(resetDeltaIdxs))) {
-                // Worker exited concurrently between checks; proceed below.
-            } else {
+            if (!mLifecycle.runOrDeferAfterWorkerExit(deferredLaunch)) {
                 return;
             }
         }
         long generation = mLifecycle.beginStartup(resetDeltaIdxs);
         if (generation == 0L) {
             Log.w(TAG, "launchStartupTask: Startup worker gate busy; deferring launch.");
-            mLifecycle.runOrDeferAfterWorkerExit(() -> launchStartupTask(resetDeltaIdxs));
-            return;
+            if (!mLifecycle.runOrDeferAfterWorkerExit(deferredLaunch)) {
+                return;
+            }
+            generation = mLifecycle.beginStartup(resetDeltaIdxs);
+            if (generation == 0L) {
+                mLifecycle.runOrDeferAfterWorkerExit(deferredLaunch);
+                return;
+            }
         }
+        long workerToken = mLifecycle.getWorkerTokenForGeneration(generation);
         onServiceStateChange(State.STARTING);
-        mStartupTask = new StartupTask(this, generation);
+        mStartupTask = new StartupTask(this, generation, workerToken, sStartupWorkerGate);
         try {
             mStartupTask.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
         } catch (RuntimeException e) {
             mStartupTask = null;
-            mLifecycle.onWorkerExited(generation);
+            Runnable pending = mLifecycle.onWorkerExited(generation);
+            if (pending != null) {
+                sMainHandler.post(pending);
+            }
             throw e;
         }
     }
@@ -412,16 +430,28 @@ public class SyncthingService extends Service {
 
         private final WeakReference<SyncthingService> refSyncthingService;
         private final long mGeneration;
+        private final long mWorkerToken;
+        private final StartupLifecycleCoordinator.WorkerGate mWorkerGate;
         private final CountDownLatch mBackgroundDone = new CountDownLatch(1);
         private final AtomicInteger mRunState = new AtomicInteger(STATE_PENDING);
 
-        StartupTask(SyncthingService context, long generation) {
+        StartupTask(
+                SyncthingService context,
+                long generation,
+                long workerToken,
+                StartupLifecycleCoordinator.WorkerGate workerGate) {
             refSyncthingService = new WeakReference<>(context);
             mGeneration = generation;
+            mWorkerToken = workerToken;
+            mWorkerGate = workerGate;
         }
 
         long getGeneration() {
             return mGeneration;
+        }
+
+        long getWorkerToken() {
+            return mWorkerToken;
         }
 
         boolean isWorkerRunning() {
@@ -474,10 +504,18 @@ public class SyncthingService extends Service {
             } finally {
                 mRunState.set(STATE_FINISHED);
                 mBackgroundDone.countDown();
-                SyncthingService syncthingService = refSyncthingService.get();
-                if (syncthingService != null) {
-                    syncthingService.mMainHandler.post(() -> syncthingService.onStartupWorkerExited(mGeneration));
-                }
+                // Always release the process-wide gate on the main looper even if the owning
+                // SyncthingService instance was already destroyed or garbage-collected.
+                sMainHandler.post(() -> {
+                    SyncthingService owner = refSyncthingService.get();
+                    if (owner != null) {
+                        owner.clearStartupTaskIfMatching(mGeneration);
+                    }
+                    Runnable pending = mWorkerGate.onWorkerExited(mWorkerToken);
+                    if (pending != null) {
+                        pending.run();
+                    }
+                });
             }
         }
 
@@ -504,14 +542,9 @@ public class SyncthingService extends Service {
         }
     }
 
-    private void onStartupWorkerExited(final long generation) {
+    private void clearStartupTaskIfMatching(final long generation) {
         if (mStartupTask != null && mStartupTask.getGeneration() == generation) {
             mStartupTask = null;
-        }
-        Runnable pending = mLifecycle.onWorkerExited(generation);
-        if (pending != null && !mDestroyed && !mDestroyScheduled) {
-            Log.i(TAG, "Previous StartupTask worker exited; running deferred post-shutdown action");
-            pending.run();
         }
     }
 
@@ -528,7 +561,11 @@ public class SyncthingService extends Service {
      * Callback on {@link StartupTask#onPostExecute}, always running on the main thread.
      */
     private void onStartupTaskCompleteListener(final long generation, @Nullable StartupResult result) {
-        onStartupWorkerExited(generation);
+        clearStartupTaskIfMatching(generation);
+        Runnable pending = mLifecycle.onWorkerExited(generation);
+        if (pending != null) {
+            sMainHandler.post(pending);
+        }
         Boolean resetDeltaIdxsObj = mLifecycle.consumeStartupTaskCompletion(generation);
         if (resetDeltaIdxsObj == null) {
             Log.v(TAG, "onStartupTaskCompleteListener: Ignoring superseded StartupTask generation " + generation);
@@ -748,15 +785,8 @@ public class SyncthingService extends Service {
             mNotificationHandler.setAppShutdownInProgress(true);
         }
         if (mStoragePermissionGranted) {
-            synchronized (mStateLock) {
-                if (mCurrentState == State.STARTING && startupTaskIsRunning()) {
-                    Log.i(TAG, "Delay shutting down syncthing binary until StartupTask finishes");
-                    mDestroyScheduled = true;
-                } else {
-                    Log.i(TAG, "Shutting down syncthing binary immediately");
-                    shutdown(State.DISABLED, () -> {});
-                }
-            }
+            Log.i(TAG, "Shutting down syncthing binary immediately");
+            shutdown(State.DISABLED, () -> {});
         } else {
             // If the storage permission got revoked, we did not start the binary and
             // are in State.INIT requiring an immediate shutdown of this service class.
@@ -839,7 +869,10 @@ public class SyncthingService extends Service {
             boolean workerExited = taskToCancel.cancelAndAwaitExit(2000);
             if (workerExited) {
                 mStartupTask = null;
-                mLifecycle.onWorkerExited(taskToCancel.getGeneration());
+                Runnable pending = mLifecycle.onWorkerExited(taskToCancel.getGeneration());
+                if (pending != null) {
+                    sMainHandler.post(pending);
+                }
             } else {
                 Log.w(TAG, "Previous StartupTask worker still unwinding past timeout; deferring replacement until exit");
             }
@@ -849,6 +882,10 @@ public class SyncthingService extends Service {
             synchronized(mStateLock) {
                 onServiceStateChange(State.ERROR);
             }
+            return;
+        }
+        if (mDestroyed || mDestroyScheduled) {
+            mLifecycle.clearPendingPostWorkerAction();
             return;
         }
         if (mLifecycle.runOrDeferAfterWorkerExit(() -> {

@@ -13,6 +13,7 @@ import android.widget.TextView;
 import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.activities.FolderPickerActivity;
 import com.nutomic.syncthingandroid.fragments.NumberPickerFragment;
+import com.nutomic.syncthingandroid.model.Folder;
 
 import java.util.concurrent.TimeUnit;
 
@@ -42,7 +43,9 @@ public class StaggeredVersioningFragment extends Fragment {
 
     private void fillArguments() {
         if (missingParameters()) {
-            mArguments.putString("maxAge", "0");
+            mArguments.putString("maxAge", String.valueOf(Folder.Versioning.DEFAULT_STAGGERED_MAX_AGE_SECONDS));
+        }
+        if (!mArguments.containsKey("versionsPath")) {
             mArguments.putString("versionsPath", "");
         }
     }
@@ -55,7 +58,8 @@ public class StaggeredVersioningFragment extends Fragment {
     //A NumberPickerFragment is nested in the fragment_staggered_versioning layout, the values for it are update below.
     private void updateNumberPicker() {
         NumberPickerFragment numberPicker = (NumberPickerFragment) getChildFragmentManager().findFragmentByTag("numberpicker_staggered_versioning");
-        numberPicker.updateNumberPicker(100, 0, getMaxAgeInDays());
+        int maxAgeDays = getMaxAgeInDays();
+        numberPicker.updateNumberPicker(Math.max(365, maxAgeDays), 0, maxAgeDays);
         numberPicker.setOnValueChangedLisenter((picker, oldVal, newVal) -> updatePreference("maxAge", (String.valueOf(TimeUnit.DAYS.toSeconds(newVal)))));
     }
 
@@ -90,6 +94,7 @@ public class StaggeredVersioningFragment extends Fragment {
     }
 
     private int getMaxAgeInDays() {
-        return (int) TimeUnit.SECONDS.toDays(Long.valueOf(mArguments.getString("maxAge")));
+        long seconds = Folder.Versioning.parseStaggeredMaxAgeSeconds(mArguments.getString("maxAge"));
+        return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, TimeUnit.SECONDS.toDays(seconds)));
     }
 }

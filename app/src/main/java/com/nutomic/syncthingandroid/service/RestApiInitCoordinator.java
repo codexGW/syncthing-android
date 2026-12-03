@@ -321,17 +321,6 @@ final class RestApiInitCoordinator {
             if (f.versioning.params == null) {
                 f.versioning.params = new HashMap<>();
             }
-            if ("staggered".equals(f.versioning.type)) {
-                String maxAge = f.versioning.params.get("maxAge");
-                if (maxAge == null) {
-                    return false;
-                }
-                try {
-                    Long.valueOf(maxAge);
-                } catch (NumberFormatException e) {
-                    return false;
-                }
-            }
         }
         if (cfg.remoteIgnoredDevices == null) {
             cfg.remoteIgnoredDevices = new ArrayList<>();

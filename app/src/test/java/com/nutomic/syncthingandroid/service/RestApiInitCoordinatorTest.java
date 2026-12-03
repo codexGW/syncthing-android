@@ -2,6 +2,7 @@ package com.nutomic.syncthingandroid.service;
 
 import com.nutomic.syncthingandroid.model.Config;
 import com.nutomic.syncthingandroid.model.Device;
+import com.nutomic.syncthingandroid.model.Folder;
 import com.nutomic.syncthingandroid.model.IgnoredFolder;
 import com.nutomic.syncthingandroid.model.RemoteIgnoredDevice;
 import com.nutomic.syncthingandroid.model.SystemInfo;
@@ -375,16 +376,45 @@ public class RestApiInitCoordinatorTest {
         assertNull(RestApiInitCoordinator.parseConfig(folderNullVersioning));
         assertNull(RestApiInitCoordinator.parseConfig(folderNullVersioning, LOCAL_ID));
 
-        String folderBadStaggered = "{"
+        String folderStaggeredEmptyParams = "{"
                 + "\"version\":37,"
                 + "\"folders\":[{\"id\":\"default\",\"type\":\"sendreceive\","
-                + "\"versioning\":{\"type\":\"staggered\",\"params\":{\"maxAge\":\"notanumber\"}},\"devices\":[]}],"
+                + "\"versioning\":{\"type\":\"staggered\",\"params\":{}},\"devices\":[]}],"
                 + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"}],"
                 + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
                 + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
                 + "}";
-        assertNull(RestApiInitCoordinator.parseConfig(folderBadStaggered));
-        assertNull(RestApiInitCoordinator.parseConfig(folderBadStaggered, LOCAL_ID));
+        Config staggeredParsed = RestApiInitCoordinator.parseConfig(folderStaggeredEmptyParams);
+        assertNotNull(staggeredParsed);
+        assertNotNull(RestApiInitCoordinator.parseConfig(folderStaggeredEmptyParams, LOCAL_ID));
+        assertEquals(31536000L, Folder.Versioning.parseStaggeredMaxAgeSeconds(
+                staggeredParsed.folders.get(0).versioning.params.get("maxAge")));
+
+        String folderSimpleNonNumericKeep = "{"
+                + "\"version\":37,"
+                + "\"folders\":[{\"id\":\"default\",\"type\":\"sendreceive\","
+                + "\"versioning\":{\"type\":\"simple\",\"params\":{\"keep\":\"abc\"}},\"devices\":[]}],"
+                + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"}],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+        Config simpleParsed = RestApiInitCoordinator.parseConfig(folderSimpleNonNumericKeep);
+        assertNotNull(simpleParsed);
+        assertNotNull(RestApiInitCoordinator.parseConfig(folderSimpleNonNumericKeep, LOCAL_ID));
+        assertEquals(5, Folder.Versioning.parseSimpleKeep(
+                simpleParsed.folders.get(0).versioning.params.get("keep")));
+
+        // Non-string param value inside versioning.params is still structurally invalid.
+        String folderNonStringParam = "{"
+                + "\"version\":37,"
+                + "\"folders\":[{\"id\":\"default\",\"type\":\"sendreceive\","
+                + "\"versioning\":{\"type\":\"simple\",\"params\":{\"keep\":5}},\"devices\":[]}],"
+                + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"}],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+        assertNull(RestApiInitCoordinator.parseConfig(folderNonStringParam));
+        assertNull(RestApiInitCoordinator.parseConfig(folderNonStringParam, LOCAL_ID));
 
         // Unnamed peer with 1-character deviceID alongside valid local device rejected on startup and reload
         String shortPeerDeviceId = "{"
@@ -439,6 +469,49 @@ public class RestApiInitCoordinatorTest {
         transport.configCallbacks.get(1).onResponse(shortPeer);
         assertEquals(0, listener.successCount);
         assertEquals(1, listener.failureCount);
+    }
+
+    @Test
+    public void startupAcceptsCoreSupportedVersioningDefaultsAndDisplayParsersUseCoreDefaults() {
+        String configWithBoth = "{"
+                + "\"version\":37,"
+                + "\"folders\":["
+                + "{\"id\":\"stag\",\"type\":\"sendreceive\",\"versioning\":{\"type\":\"staggered\",\"params\":{}},\"devices\":[]},"
+                + "{\"id\":\"simp\",\"type\":\"sendreceive\",\"versioning\":{\"type\":\"simple\",\"params\":{\"keep\":\"abc\"}},\"devices\":[]},"
+                + "{\"id\":\"trash\",\"type\":\"sendreceive\",\"versioning\":{\"type\":\"trashcan\",\"params\":{\"cleanoutDays\":\"bad\"}},\"devices\":[]}"
+                + "],"
+                + "\"devices\":[{\"deviceID\":\"" + LOCAL_ID + "\",\"name\":\"Phone\"}],"
+                + "\"gui\":{\"address\":\"127.0.0.1:8384\"},"
+                + "\"options\":{\"listenAddresses\":[\"default\"],\"globalAnnounceServers\":[\"default\"]}"
+                + "}";
+
+        QueuedTransport transport = new QueuedTransport();
+        RecordingScheduler scheduler = new RecordingScheduler();
+        RecordingListener listener = new RecordingListener();
+        RestApiInitCoordinator coordinator = new RestApiInitCoordinator(transport, scheduler, listener, 1, 50L);
+
+        coordinator.start();
+        transport.versionCallbacks.get(0).onResponse(VALID_VERSION);
+        transport.configCallbacks.get(0).onResponse(configWithBoth);
+        transport.statusCallbacks.get(0).onResponse(VALID_STATUS);
+
+        assertEquals(1, listener.successCount);
+        assertEquals(0, listener.failureCount);
+        assertEquals(3, listener.lastConfig.folders.size());
+
+        // Reload path also accepts the exact same core-supported payload.
+        assertNotNull(RestApiInitCoordinator.parseConfig(configWithBoth, LOCAL_ID));
+
+        // Display/editor parsers fall back to Syncthing v2.1.7 core defaults without throwing.
+        assertEquals(31536000L, Folder.Versioning.parseStaggeredMaxAgeSeconds(
+                listener.lastConfig.folders.get(0).versioning.params.get("maxAge")));
+        assertEquals(5, Folder.Versioning.parseSimpleKeep(
+                listener.lastConfig.folders.get(1).versioning.params.get("keep")));
+        assertEquals(0, Folder.Versioning.parseTrashcanCleanoutDays(
+                listener.lastConfig.folders.get(2).versioning.params.get("cleanoutDays")));
+        assertEquals(42, Folder.Versioning.parseSimpleKeep("42"));
+        assertEquals(86400L, Folder.Versioning.parseStaggeredMaxAgeSeconds("86400"));
+        assertEquals(14, Folder.Versioning.parseTrashcanCleanoutDays("14"));
     }
 
     @Test

@@ -43,8 +43,48 @@ public class Folder {
     public String invalid;
 
     public static class Versioning implements Serializable {
+        /** Syncthing core default from {@code lib/versioner/simple.go}. */
+        public static final int DEFAULT_SIMPLE_KEEP = 5;
+        /** Syncthing core default (~1 year) from {@code lib/versioner/staggered.go}. */
+        public static final long DEFAULT_STAGGERED_MAX_AGE_SECONDS = 31536000L;
+        /** Syncthing core default from {@code lib/versioner/trashcan.go}. */
+        public static final int DEFAULT_TRASHCAN_CLEANOUT_DAYS = 0;
+
         public String type;
         public Map<String, String> params = new HashMap<>();
+
+        public static int parseSimpleKeep(String raw) {
+            if (raw == null) {
+                return DEFAULT_SIMPLE_KEEP;
+            }
+            try {
+                return Integer.parseInt(raw.trim());
+            } catch (NumberFormatException e) {
+                return DEFAULT_SIMPLE_KEEP;
+            }
+        }
+
+        public static long parseStaggeredMaxAgeSeconds(String raw) {
+            if (raw == null) {
+                return DEFAULT_STAGGERED_MAX_AGE_SECONDS;
+            }
+            try {
+                return Long.parseLong(raw.trim());
+            } catch (NumberFormatException e) {
+                return DEFAULT_STAGGERED_MAX_AGE_SECONDS;
+            }
+        }
+
+        public static int parseTrashcanCleanoutDays(String raw) {
+            if (raw == null) {
+                return DEFAULT_TRASHCAN_CLEANOUT_DAYS;
+            }
+            try {
+                return Integer.parseInt(raw.trim());
+            } catch (NumberFormatException e) {
+                return DEFAULT_TRASHCAN_CLEANOUT_DAYS;
+            }
+        }
     }
 
     public static class MinDiskFree {

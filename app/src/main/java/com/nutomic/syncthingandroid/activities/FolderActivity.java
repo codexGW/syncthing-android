@@ -39,6 +39,7 @@ import com.nutomic.syncthingandroid.util.Util;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.Map;
@@ -744,7 +745,7 @@ public class FolderActivity extends SyncthingActivity
     }
 
     private void updateVersioningDescription() {
-        if (mFolder == null){
+        if (mFolder == null || mFolder.versioning == null) {
             return;
         }
 
@@ -753,24 +754,37 @@ public class FolderActivity extends SyncthingActivity
             return;
         }
 
+        Map<String, String> params = mFolder.versioning.params != null
+                ? mFolder.versioning.params
+                : Collections.emptyMap();
+
         switch (mFolder.versioning.type) {
-            case "simple":
+            case "simple": {
+                int keep = Folder.Versioning.parseSimpleKeep(params.get("keep"));
                 setVersioningDescription(getString(R.string.type_simple),
-                        getString(R.string.simple_versioning_info, mFolder.versioning.params.get("keep")));
+                        getString(R.string.simple_versioning_info, String.valueOf(keep)));
                 break;
-            case "trashcan":
+            }
+            case "trashcan": {
+                int cleanoutDays = Folder.Versioning.parseTrashcanCleanoutDays(params.get("cleanoutDays"));
                 setVersioningDescription(getString(R.string.type_trashcan),
-                        getString(R.string.trashcan_versioning_info, mFolder.versioning.params.get("cleanoutDays")));
+                        getString(R.string.trashcan_versioning_info, String.valueOf(cleanoutDays)));
                 break;
-            case "staggered":
-                int maxAge = (int) TimeUnit.SECONDS.toDays(Long.valueOf(mFolder.versioning.params.get("maxAge")));
+            }
+            case "staggered": {
+                long maxAgeSeconds = Folder.Versioning.parseStaggeredMaxAgeSeconds(params.get("maxAge"));
+                int maxAge = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, TimeUnit.SECONDS.toDays(maxAgeSeconds)));
+                String versionsPath = params.get("versionsPath");
                 setVersioningDescription(getString(R.string.type_staggered),
-                        getString(R.string.staggered_versioning_info, maxAge, mFolder.versioning.params.get("versionsPath")));
+                        getString(R.string.staggered_versioning_info, maxAge, versionsPath != null ? versionsPath : ""));
                 break;
-            case "external":
+            }
+            case "external": {
+                String command = params.get("command");
                 setVersioningDescription(getString(R.string.type_external),
-                        getString(R.string.external_versioning_info, mFolder.versioning.params.get("command")));
+                        getString(R.string.external_versioning_info, command != null ? command : ""));
                 break;
+            }
         }
     }
 
