@@ -23,7 +23,7 @@ Download the signed APK and its `.sha256` checksum from [GitHub Releases](https:
 sha256sum -c syncthing-android-v<version>-arm64-v8a.apk.sha256
 ```
 
-You can also verify the APK's signing certificate SHA-256 fingerprint against `.github/release-cert-sha256.txt` (once published in the repository) using `apksigner verify --print-certs`.
+You can also verify the APK's signing certificate SHA-256 fingerprint against `.github/release-cert-sha256.txt` using `apksigner verify --print-certs`.
 
 ### Obtainium
 
@@ -36,7 +36,7 @@ To track releases automatically with [Obtainium](https://github.com/ImranR98/Obt
 
 Depending on your Android version and Play Protect settings, installing the APK may show a **Google Play Protect** dialog titled **"Unsafe app blocked"** saying *"This app was built for an older version of Android and doesn't include the latest privacy protections."*
 
-This appears because the app still targets Android 13 (API 33), inherited from the archived upstream app, not because of a malware detection; see [`MAINTAINING.md`](MAINTAINING.md#2-future-targetsdk--34-considerations) for why `targetSdk` is pinned there. After verifying the APK's checksum and signing certificate, tap **More details** → **Install anyway** to continue (tapping **Got it** cancels the install).
+The warning refers to the app's Android 13 target (API 33), which this fork inherited from the archived upstream app; see [`MAINTAINING.md`](MAINTAINING.md#2-future-targetsdk--34-considerations) for why `targetSdk` is pinned there. If the checksum and signing certificate fingerprint both match the release and you want to continue, tap **More details** → **Install anyway**. Tap **Got it** to cancel.
 
 ## Migrating from the Archived Official App
 
