@@ -65,6 +65,8 @@ public class RestApiLogLevelsTest {
         assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":123}}"));
         assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":{}}}"));
         assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":\"REST API\",\"\":null}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":\"line1\nline2\"}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":\"REST API\"},\"extra\":TRUE}"));
         assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":\"REST API\"}} trailing"));
     }
 
@@ -94,12 +96,20 @@ public class RestApiLogLevelsTest {
         assertFalse(RestApi.applyLogLevelPackagesIfValid("{packages:{}}", "v2.1.7", store));
         assertFalse(RestApi.applyLogLevelPackagesIfValid("{\"packages\":{\"\":null}}", "v2.1.7", store));
         assertFalse(RestApi.applyLogLevelPackagesIfValid("{\"packages\":{}}", "v2.1.7", store));
+        assertFalse(RestApi.applyLogLevelPackagesIfValid("{\"packages\":{\"model\":\"line1\nline2\"}}", "v2.1.7", store));
+        assertFalse(RestApi.applyLogLevelPackagesIfValid("{\"packages\":{\"model\":\"ok\"},\"extra\":TRUE}", "v2.1.7", store));
         assertEquals(0, store.saveCount);
         assertEquals(existing, store.packages);
         assertEquals("v2.1.6", store.lastBinaryVersion);
 
         String valid = "{\"packages\":{\"api\":\"REST API\",\"db\":\"Database\"}}";
-        assertTrue(RestApi.applyLogLevelPackagesIfValid(valid, "v2.1.7", store));
+        // Shutdown / superseded owner must never write SharedPreferences even on a valid payload.
+        assertFalse(RestApi.applyLogLevelPackagesIfValid(valid, "v2.1.7", store, () -> false));
+        assertEquals(0, store.saveCount);
+        assertEquals(existing, store.packages);
+        assertEquals("v2.1.6", store.lastBinaryVersion);
+
+        assertTrue(RestApi.applyLogLevelPackagesIfValid(valid, "v2.1.7", store, () -> true));
         assertEquals(1, store.saveCount);
         assertEquals(new HashSet<>(Arrays.asList("api", "db")), store.packages);
         assertEquals("v2.1.7", store.lastBinaryVersion);

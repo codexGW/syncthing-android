@@ -15,6 +15,7 @@ import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import androidx.annotation.Nullable;
 import android.util.Log;
@@ -46,11 +47,15 @@ public class RunConditionMonitor {
     private static final String POWER_SOURCE_CHARGER = "ac_power";
     private static final String POWER_SOURCE_BATTERY = "battery_power";
 
+    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean mShutdown = false;
     private @Nullable Object mSyncStatusObserverHandle = null;
     private final SyncStatusObserver mSyncStatusObserver = new SyncStatusObserver() {
         @Override
         public void onStatusChanged(int which) {
-            updateShouldRunDecision();
+            // SyncStatusObserver is invoked on a binder thread; serialize evaluation and
+            // listener delivery onto the main looper to prevent races with service transitions.
+            mMainHandler.post(() -> updateShouldRunDecision());
         }
     };
 
@@ -105,6 +110,9 @@ public class RunConditionMonitor {
 
     public void shutdown() {
         Log.v(TAG, "Shutting down");
+        mShutdown = true;
+        mOnRunConditionChangedListener = null;
+        mMainHandler.removeCallbacksAndMessages(null);
         if (mSyncStatusObserverHandle != null) {
             ContentResolver.removeStatusChangeListener(mSyncStatusObserverHandle);
             mSyncStatusObserverHandle = null;
@@ -117,13 +125,7 @@ public class RunConditionMonitor {
         public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_POWER_CONNECTED.equals(intent.getAction())
                     || Intent.ACTION_POWER_DISCONNECTED.equals(intent.getAction())) {
-                Handler handler = new Handler();
-                handler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        updateShouldRunDecision();
-                    }
-                }, 5000);
+                mMainHandler.postDelayed(() -> updateShouldRunDecision(), 5000);
             }
         }
     }
@@ -147,17 +149,28 @@ public class RunConditionMonitor {
     }
 
     public void updateShouldRunDecision() {
+        if (mShutdown) {
+            return;
+        }
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mMainHandler.post(this::updateShouldRunDecision);
+            return;
+        }
         // Reason if the current conditions changed the result of decideShouldRun()
         // compared to the last determined result.
         RunConditionCheckResult result = decideShouldRun();
         boolean change;
         synchronized (this) {
+            if (mShutdown) {
+                return;
+            }
             change = lastRunConditionCheckResult == null || !lastRunConditionCheckResult.equals(result);
             lastRunConditionCheckResult = result;
         }
         if (change) {
-            if (mOnRunConditionChangedListener != null) {
-                mOnRunConditionChangedListener.onRunConditionChanged(result);
+            OnRunConditionChangedListener listener = mOnRunConditionChangedListener;
+            if (listener != null && !mShutdown) {
+                listener.onRunConditionChanged(result);
             }
         }
     }

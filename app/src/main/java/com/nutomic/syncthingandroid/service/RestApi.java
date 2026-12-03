@@ -21,6 +21,7 @@ import com.google.gson.JsonParser;
 import com.nutomic.syncthingandroid.BuildConfig;
 import com.nutomic.syncthingandroid.SyncthingApp;
 import com.nutomic.syncthingandroid.activities.ShareActivity;
+import com.nutomic.syncthingandroid.http.ApiRequest;
 import com.nutomic.syncthingandroid.http.GetRequest;
 import com.nutomic.syncthingandroid.http.PostRequest;
 import com.nutomic.syncthingandroid.http.PostConfigRequest;
@@ -51,6 +52,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.inject.Inject;
 
@@ -120,6 +122,8 @@ public class RestApi {
 
     private final Handler mInitHandler = new Handler(Looper.getMainLooper());
     private final RestApiInitCoordinator mInitCoordinator;
+    private final Object mRequestTag = new Object();
+    private final AtomicBoolean mShutdown = new AtomicBoolean(false);
 
     /**
      * Object that must be locked upon accessing mConfig
@@ -144,6 +148,10 @@ public class RestApi {
 
     public interface OnApiInitFailedListener {
         void onApiInitFailed(String reason);
+    }
+
+    interface ActiveGuard {
+        boolean isActive();
     }
 
     interface LogLevelCacheStore {
@@ -176,24 +184,30 @@ public class RestApi {
     private RestApiInitCoordinator createInitCoordinator() {
         RestApiInitCoordinator.Transport transport = new RestApiInitCoordinator.Transport() {
             @Override
-            public void fetchVersion(RestApiInitCoordinator.ResponseCallback callback) {
-                new GetRequest(mContext, mUrl, GetRequest.URI_VERSION, mApiKey, null,
+            public RestApiInitCoordinator.Cancellable fetchVersion(RestApiInitCoordinator.ResponseCallback callback) {
+                GetRequest req = new GetRequest(mContext, mUrl, GetRequest.URI_VERSION, mApiKey, null,
                         callback::onResponse,
-                        error -> callback.onError(String.valueOf(error)));
+                        error -> callback.onError(String.valueOf(error)),
+                        mRequestTag, 0);
+                return req::cancel;
             }
 
             @Override
-            public void fetchConfig(RestApiInitCoordinator.ResponseCallback callback) {
-                new GetRequest(mContext, mUrl, GetRequest.URI_CONFIG, mApiKey, null,
+            public RestApiInitCoordinator.Cancellable fetchConfig(RestApiInitCoordinator.ResponseCallback callback) {
+                GetRequest req = new GetRequest(mContext, mUrl, GetRequest.URI_CONFIG, mApiKey, null,
                         callback::onResponse,
-                        error -> callback.onError(String.valueOf(error)));
+                        error -> callback.onError(String.valueOf(error)),
+                        mRequestTag, 0);
+                return req::cancel;
             }
 
             @Override
-            public void fetchSystemInfo(RestApiInitCoordinator.ResponseCallback callback) {
-                new GetRequest(mContext, mUrl, GetRequest.URI_SYSTEM, mApiKey, null,
+            public RestApiInitCoordinator.Cancellable fetchSystemInfo(RestApiInitCoordinator.ResponseCallback callback) {
+                GetRequest req = new GetRequest(mContext, mUrl, GetRequest.URI_SYSTEM, mApiKey, null,
                         callback::onResponse,
-                        error -> callback.onError(String.valueOf(error)));
+                        error -> callback.onError(String.valueOf(error)),
+                        mRequestTag, 0);
+                return req::cancel;
             }
         };
         RestApiInitCoordinator.Scheduler scheduler = new RestApiInitCoordinator.Scheduler() {
@@ -210,6 +224,9 @@ public class RestApi {
         RestApiInitCoordinator.CompletionListener completion = new RestApiInitCoordinator.CompletionListener() {
             @Override
             public void onInitSuccess(String version, Config config, SystemInfo systemInfo) {
+                if (mShutdown.get()) {
+                    return;
+                }
                 mVersion = version;
                 Log.i(TAG, "Syncthing version is " + mVersion);
                 synchronized (mConfigLock) {
@@ -225,6 +242,9 @@ public class RestApi {
 
             @Override
             public void onInitFailure(String reason) {
+                if (mShutdown.get()) {
+                    return;
+                }
                 Log.e(TAG, "Authenticated REST initialization failed: " + reason);
                 if (mOnApiInitFailedListener != null) {
                     mOnApiInitFailedListener.onApiInitFailed(reason);
@@ -239,16 +259,26 @@ public class RestApi {
      * (or {@link OnApiInitFailedListener} after bounded retries are exhausted).
      */
     public void readConfigFromRestApi() {
+        if (mShutdown.get()) {
+            return;
+        }
         Log.v(TAG, "Reading config from REST ...");
         mInitCoordinator.start();
     }
 
     public void reloadConfig() {
-        new GetRequest(mContext, mUrl, GetRequest.URI_CONFIG, mApiKey, null, this::onReloadConfigComplete);
+        if (mShutdown.get()) {
+            return;
+        }
+        new GetRequest(mContext, mUrl, GetRequest.URI_CONFIG, mApiKey, null,
+                this::onReloadConfigComplete, null, mRequestTag, 5);
     }
 
     private void onReloadConfigComplete(String result) {
-        Config parsed = RestApiInitCoordinator.parseConfig(result);
+        if (mShutdown.get()) {
+            return;
+        }
+        Config parsed = RestApiInitCoordinator.parseConfig(result, mLocalDeviceId);
         if (parsed == null) {
             Log.w(TAG, "onReloadConfigComplete: Ignoring malformed config response");
             return;
@@ -299,15 +329,27 @@ public class RestApi {
     }
 
     /**
-     * Parses and stores log-level packages only if the payload is valid, preserving the
-     * previous cached packages and binary version on any rejected payload.
+     * Parses and stores log-level packages only if the owner is still active and the payload is
+     * valid, preserving the previous cached packages and binary version on any rejected payload
+     * or stale callback after shutdown.
      */
     static boolean applyLogLevelPackagesIfValid(String jsonResult, String binaryVersion, LogLevelCacheStore store) {
+        return applyLogLevelPackagesIfValid(jsonResult, binaryVersion, store, () -> true);
+    }
+
+    static boolean applyLogLevelPackagesIfValid(
+            String jsonResult,
+            String binaryVersion,
+            LogLevelCacheStore store,
+            ActiveGuard activeGuard) {
+        if (activeGuard == null || !activeGuard.isActive()) {
+            return false;
+        }
         if (binaryVersion == null || binaryVersion.isEmpty() || store == null) {
             return false;
         }
         Set<String> facilitiesToStore = parseLogLevelPackages(jsonResult);
-        if (facilitiesToStore == null) {
+        if (facilitiesToStore == null || !activeGuard.isActive()) {
             return false;
         }
         store.save(facilitiesToStore, binaryVersion);
@@ -321,6 +363,9 @@ public class RestApi {
      * Precondition: {@link #mVersion} read from REST
      */
     private void updateDebugFacilitiesCache() {
+        if (mShutdown.get()) {
+            return;
+        }
         final SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(mContext);
         final LogLevelCacheStore store = new LogLevelCacheStore() {
             @Override
@@ -336,13 +381,16 @@ public class RestApi {
                         .apply();
             }
         };
-        if (!mVersion.equals(store.getLastBinaryVersion())) {
+        final String targetVersion = mVersion;
+        if (!targetVersion.equals(store.getLastBinaryVersion())) {
             // First binary launch or binary upgraded case.
             new GetRequest(mContext, mUrl, GetRequest.URI_LOGLEVELS, mApiKey, null, result -> {
-                if (!applyLogLevelPackagesIfValid(result, mVersion, store)) {
-                    Log.w(TAG, "updateDebugFacilitiesCache: Rejected invalid log level packages payload");
+                if (!applyLogLevelPackagesIfValid(result, targetVersion, store, () -> !mShutdown.get())) {
+                    if (!mShutdown.get()) {
+                        Log.w(TAG, "updateDebugFacilitiesCache: Rejected invalid log level packages payload");
+                    }
                 }
-            });
+            }, null, mRequestTag, 0);
         }
     }
 
@@ -469,7 +517,9 @@ public class RestApi {
     }
 
     public void shutdown() {
+        mShutdown.set(true);
         mInitCoordinator.cancel();
+        ApiRequest.cancelRequestsByTag(mRequestTag);
         mNotificationHandler.cancelRestartNotification();
     }
 

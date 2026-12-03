@@ -17,6 +17,7 @@ public class PollWebGuiAvailableTaskTest {
     public void isHealthResponseOk_acceptsOnlyStrictJsonStatusOk() {
         assertTrue(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\"}"));
         assertTrue(PollWebGuiAvailableTask.isHealthResponseOk("  { \"status\" : \"OK\" } \n"));
+        assertTrue(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\",\"note\":\"line1\\nline2\"}"));
     }
 
     @Test
@@ -30,6 +31,13 @@ public class PollWebGuiAvailableTaskTest {
     public void isHealthResponseOk_rejectsLenientAndTrailingGarbageJson() {
         assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{status:OK}"));
         assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{'status':'OK'}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\",\"extra\":TRUE}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\",\"extra\":FALSE}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\",\"extra\":NULL}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\",\"note\":\"line1\nline2\"}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\",\"note\":\"tab\there\"}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\",\"extra\":01}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\",}"));
         assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\"} trailing"));
         assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("/* comment */ {\"status\":\"OK\"}"));
     }

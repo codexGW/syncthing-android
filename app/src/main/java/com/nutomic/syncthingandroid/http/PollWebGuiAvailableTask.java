@@ -37,6 +37,7 @@ public class PollWebGuiAvailableTask extends ApiRequest {
      * Object that must be locked upon accessing mListener
      */
     private final Object mListenerLock = new Object();
+    private final Object mRequestTag = new Object();
 
     public PollWebGuiAvailableTask(Context context, URL url, String apiKey,
                                    OnSuccessListener listener) {
@@ -72,11 +73,13 @@ public class PollWebGuiAvailableTask extends ApiRequest {
             mListener = null;
         }
         mHandler.removeCallbacksAndMessages(null);
+        cancel();
+        ApiRequest.cancelRequestsByTag(mRequestTag);
     }
 
     private void performRequest() {
         Uri uri = buildUri(Collections.emptyMap());
-        connect(Request.Method.GET, uri, null, this::onSuccess, this::onError);
+        connect(Request.Method.GET, uri, null, this::onSuccess, this::onError, mRequestTag, 0);
     }
 
     private void onSuccess(String result) {

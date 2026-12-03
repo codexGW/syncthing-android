@@ -10,6 +10,7 @@ import android.widget.ImageView;
 
 import com.android.volley.AuthFailureError;
 import com.android.volley.DefaultRetryPolicy;
+import com.android.volley.Request;
 import com.android.volley.RequestQueue;
 import com.android.volley.VolleyError;
 import com.android.volley.toolbox.HurlStack;
@@ -56,20 +57,45 @@ public abstract class ApiRequest {
         void onError(VolleyError error);
     }
 
-    private static RequestQueue sVolleyQueue;
+    private static volatile RequestQueue sVolleyQueue;
 
     private RequestQueue getVolleyQueue() {
-        if (sVolleyQueue == null) {
-            Context context = mContext.getApplicationContext();
-            sVolleyQueue = Volley.newRequestQueue(context, new NetworkStack());
+        RequestQueue queue = sVolleyQueue;
+        if (queue == null) {
+            synchronized (ApiRequest.class) {
+                queue = sVolleyQueue;
+                if (queue == null) {
+                    Context context = mContext.getApplicationContext();
+                    queue = Volley.newRequestQueue(context, new NetworkStack());
+                    sVolleyQueue = queue;
+                }
+            }
         }
-        return sVolleyQueue;
+        return queue;
+    }
+
+    /**
+     * Cancels all queued or in-flight Volley requests bearing {@code tag}.
+     */
+    public static void cancelRequestsByTag(@Nullable Object tag) {
+        RequestQueue queue = sVolleyQueue;
+        if (queue != null && tag != null) {
+            queue.cancelAll(tag);
+        }
     }
 
     private final Context mContext;
     private final URL mUrl;
     private final String mPath;
     private final String mApiKey;
+    private volatile @Nullable Request<?> mActiveRequest;
+
+    public void cancel() {
+        Request<?> req = mActiveRequest;
+        if (req != null) {
+            req.cancel();
+        }
+    }
 
     ApiRequest(Context context, URL url, String path, String apiKey) {
         mContext = context;
@@ -93,6 +119,15 @@ public abstract class ApiRequest {
      */
     void connect(int requestMethod, Uri uri, @Nullable String requestBody,
                  @Nullable OnSuccessListener listener, @Nullable OnErrorListener errorListener) {
+        connect(requestMethod, uri, requestBody, listener, errorListener, null, 5);
+    }
+
+    /**
+     * Opens the connection with an optional cancellation tag and explicit Volley retry count.
+     */
+    Request<?> connect(int requestMethod, Uri uri, @Nullable String requestBody,
+                       @Nullable OnSuccessListener listener, @Nullable OnErrorListener errorListener,
+                       @Nullable Object requestTag, int maxRetries) {
         Log.v(TAG, "Performing request to " + uri.toString());
         StringRequest request = new StringRequest(requestMethod, uri.toString(), reply -> {
             if (listener != null) {
@@ -121,9 +156,14 @@ public abstract class ApiRequest {
 
         // Some requests seem to be slow or fail, make sure this doesn't break the app
         // (eg if an event request fails, new event requests won't be triggered).
-        request.setRetryPolicy(new DefaultRetryPolicy(5000, 5,
+        request.setRetryPolicy(new DefaultRetryPolicy(5000, Math.max(0, maxRetries),
                 DefaultRetryPolicy.DEFAULT_BACKOFF_MULT));
+        if (requestTag != null) {
+            request.setTag(requestTag);
+        }
+        mActiveRequest = request;
         getVolleyQueue().add(request);
+        return request;
     }
 
     /**

@@ -34,10 +34,17 @@ public class GetRequest extends ApiRequest {
     public GetRequest(Context context, URL url, String path, String apiKey,
                       @Nullable Map<String, String> params, OnSuccessListener listener,
                       @Nullable OnErrorListener errorListener) {
+        this(context, url, path, apiKey, params, listener, errorListener, null, 5);
+    }
+
+    public GetRequest(Context context, URL url, String path, String apiKey,
+                      @Nullable Map<String, String> params, OnSuccessListener listener,
+                      @Nullable OnErrorListener errorListener,
+                      @Nullable Object requestTag, int maxVolleyRetries) {
         super(context, url, path, apiKey);
         Map<String, String> safeParams = Optional.fromNullable(params).or(Collections.emptyMap());
         Uri uri = buildUri(safeParams);
-        connect(Request.Method.GET, uri, null, listener, errorListener);
+        connect(Request.Method.GET, uri, null, listener, errorListener, requestTag, maxVolleyRetries);
     }
 
 }

@@ -90,4 +90,20 @@ public class SyncthingServiceLifecycleTest {
                 StartupLifecycleCoordinator.ExitDecision.NO_RESTART,
                 coordinator.onMainProcessExit(newGen, SyncthingService.State.ACTIVE, 5, 4_000L));
     }
+
+    @Test
+    public void exit3DoesNotRestartWhenRunConditionsForbidRunning() {
+        SyncthingRunnable.RestartRateLimiter limiter =
+                new SyncthingRunnable.RestartRateLimiter(3, 300_000L);
+        StartupLifecycleCoordinator coordinator = new StartupLifecycleCoordinator(limiter);
+
+        long gen = coordinator.beginStartup(false);
+        assertEquals(
+                StartupLifecycleCoordinator.ExitDecision.STOP,
+                coordinator.onMainProcessExit(gen, SyncthingService.State.ACTIVE, 3, 1_000L, false));
+        // Must not consume a restart budget slot when suppressed by run conditions.
+        assertEquals(
+                StartupLifecycleCoordinator.ExitDecision.RESTART,
+                coordinator.onMainProcessExit(gen, SyncthingService.State.ACTIVE, 3, 2_000L, true));
+    }
 }

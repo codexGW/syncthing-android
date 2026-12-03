@@ -70,6 +70,15 @@ final class StartupLifecycleCoordinator {
             SyncthingService.State currentState,
             int exitCode,
             long nowMs) {
+        return onMainProcessExit(generation, currentState, exitCode, nowMs, true);
+    }
+
+    synchronized ExitDecision onMainProcessExit(
+            long generation,
+            SyncthingService.State currentState,
+            int exitCode,
+            long nowMs,
+            boolean shouldRun) {
         if (generation == 0 || generation != mCurrentGeneration) {
             return ExitDecision.IGNORE;
         }
@@ -83,6 +92,9 @@ final class StartupLifecycleCoordinator {
             case NO_RESTART:
                 return ExitDecision.NO_RESTART;
             case RESTART:
+                if (!shouldRun) {
+                    return ExitDecision.STOP;
+                }
                 if (mRestartLimiter.allowRestart(nowMs)) {
                     return ExitDecision.RESTART;
                 }

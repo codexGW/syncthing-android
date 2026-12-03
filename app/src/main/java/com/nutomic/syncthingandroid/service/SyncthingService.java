@@ -25,6 +25,8 @@ import java.lang.ref.WeakReference;
 import java.net.URL;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.inject.Inject;
@@ -181,6 +183,7 @@ public class SyncthingService extends Service {
      * in that case, perform stop in {@link onApiAvailable}.
      */
     private boolean mDestroyScheduled = false;
+    private boolean mDestroyed = false;
 
     /**
      * True if the user granted the storage permission.
@@ -283,6 +286,17 @@ public class SyncthingService extends Service {
      * {@link #onServiceStateChange} is called while applying the decision change.
      */
     private void onUpdatedShouldRunDecision(RunConditionCheckResult result) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mMainHandler.post(() -> applyShouldRunDecision(result));
+            return;
+        }
+        applyShouldRunDecision(result);
+    }
+
+    private void applyShouldRunDecision(RunConditionCheckResult result) {
+        if (mDestroyed || mDestroyScheduled) {
+            return;
+        }
         boolean newShouldRunDecision = result.isShouldRun();
         boolean reasonsChanged = !mCurrentCheckResult.getAndSet(result).equals(result);
         if (reasonsChanged) {
@@ -302,7 +316,9 @@ public class SyncthingService extends Service {
                         // HACK: Make sure there is no syncthing binary left running from an improper
                         // shutdown (eg Play Store update).
                         shutdown(State.INIT, () -> {
-                            launchStartupTask();
+                            if (mLastDeterminedShouldRun && !mDestroyed && !mDestroyScheduled) {
+                                launchStartupTask();
+                            }
                         });
                         break;
                     case STARTING:
@@ -354,80 +370,127 @@ public class SyncthingService extends Service {
         return mStartupTask != null && mStartupTask.getStatus() == AsyncTask.Status.RUNNING;
     }
 
+    private static final class StartupResult {
+        final @Nullable ConfigXml config;
+        final @Nullable ConfigXml.OpenConfigException error;
+
+        StartupResult(@Nullable ConfigXml config, @Nullable ConfigXml.OpenConfigException error) {
+            this.config = config;
+            this.error = error;
+        }
+    }
+
     /**
      * Sets up the initial configuration, and updates the config when coming from an old
-     * version.
+     * version. Keeps the loaded {@link ConfigXml} and any error task-local so a cancelled
+     * or superseded worker thread can never mutate service state or overwrite a replacement.
      */
-     private static class StartupTask extends AsyncTask<Void, Void, Void> {
-         private final WeakReference<SyncthingService> refSyncthingService;
-         private final long mGeneration;
+    private static class StartupTask extends AsyncTask<Void, Void, StartupResult> {
+        private final WeakReference<SyncthingService> refSyncthingService;
+        private final long mGeneration;
+        private final CountDownLatch mBackgroundDone = new CountDownLatch(1);
 
-         StartupTask(SyncthingService context, long generation) {
-             refSyncthingService = new WeakReference<>(context);
-             mGeneration = generation;
-         }
+        StartupTask(SyncthingService context, long generation) {
+            refSyncthingService = new WeakReference<>(context);
+            mGeneration = generation;
+        }
 
-         @Override
-         protected Void doInBackground(Void... voids) {
-             SyncthingService syncthingService = refSyncthingService.get();
-             if (syncthingService == null) {
-                 cancel(true);
-                 return null;
-             }
-             try {
-                 syncthingService.mConfig = new ConfigXml(syncthingService);
-                 syncthingService.mConfig.updateIfNeeded();
-             } catch (ConfigXml.OpenConfigException e) {
-                 syncthingService.mLifecycle.onStartupTaskCancelled(mGeneration);
-                 syncthingService.mNotificationHandler.showCrashedNotification(R.string.config_create_failed, true);
-                 synchronized (syncthingService.mStateLock) {
-                     syncthingService.onServiceStateChange(State.ERROR);
-                 }
-                 cancel(true);
-             }
-             return null;
-         }
+        void awaitBackgroundExit(long timeoutMs) {
+            try {
+                mBackgroundDone.await(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
 
-         @Override
-         protected void onCancelled() {
-             SyncthingService syncthingService = refSyncthingService.get();
-             if (syncthingService != null) {
-                 syncthingService.mLifecycle.onStartupTaskCancelled(mGeneration);
-                 if (syncthingService.mDestroyScheduled && syncthingService.mLifecycle.isCurrentGeneration(mGeneration)) {
-                     syncthingService.mDestroyScheduled = false;
-                     syncthingService.shutdown(State.DISABLED, () -> {});
-                     syncthingService.stopSelf();
-                 }
-             }
-         }
+        @Override
+        protected StartupResult doInBackground(Void... voids) {
+            try {
+                SyncthingService syncthingService = refSyncthingService.get();
+                if (syncthingService == null || isCancelled()) {
+                    return null;
+                }
+                try {
+                    ConfigXml config = new ConfigXml(syncthingService);
+                    if (isCancelled()) {
+                        return null;
+                    }
+                    config.updateIfNeeded();
+                    return new StartupResult(config, null);
+                } catch (ConfigXml.OpenConfigException e) {
+                    return new StartupResult(null, e);
+                }
+            } finally {
+                mBackgroundDone.countDown();
+            }
+        }
 
-         @Override
-         protected void onPostExecute(Void aVoid) {
-             // Get a reference to the service if it is still there.
-             SyncthingService syncthingService = refSyncthingService.get();
-             if (syncthingService != null) {
-                 syncthingService.onStartupTaskCompleteListener(mGeneration);
-             }
-         }
-     }
+        @Override
+        protected void onCancelled(StartupResult result) {
+            onCancelled();
+        }
 
-     /**
-      * Callback on {@link StartupTask#onPostExecute}.
-      */
-     private void onStartupTaskCompleteListener(final long generation) {
-         Boolean resetDeltaIdxsObj = mLifecycle.consumeStartupTaskCompletion(generation);
-         if (resetDeltaIdxsObj == null) {
-             Log.v(TAG, "onStartupTaskCompleteListener: Ignoring superseded StartupTask generation " + generation);
-             return;
-         }
-         if (mDestroyScheduled) {
-             Log.i(TAG, "onStartupTaskCompleteListener: Executing deferred shutdown before daemon launch");
-             mDestroyScheduled = false;
-             shutdown(State.DISABLED, () -> {});
-             stopSelf();
-             return;
-         }
-         boolean resetDeltaIdxs = resetDeltaIdxsObj;
+        @Override
+        protected void onCancelled() {
+            SyncthingService syncthingService = refSyncthingService.get();
+            if (syncthingService != null) {
+                syncthingService.onStartupTaskCancelled(mGeneration);
+            }
+        }
+
+        @Override
+        protected void onPostExecute(StartupResult result) {
+            // Get a reference to the service if it is still there.
+            SyncthingService syncthingService = refSyncthingService.get();
+            if (syncthingService != null) {
+                syncthingService.onStartupTaskCompleteListener(mGeneration, result);
+            }
+        }
+    }
+
+    private void onStartupTaskCancelled(final long generation) {
+        mLifecycle.onStartupTaskCancelled(generation);
+        if (mDestroyScheduled && mLifecycle.isCurrentGeneration(generation)) {
+            mDestroyScheduled = false;
+            shutdown(State.DISABLED, () -> {});
+            stopSelf();
+        }
+    }
+
+    /**
+     * Callback on {@link StartupTask#onPostExecute}, always running on the main thread.
+     */
+    private void onStartupTaskCompleteListener(final long generation, @Nullable StartupResult result) {
+        Boolean resetDeltaIdxsObj = mLifecycle.consumeStartupTaskCompletion(generation);
+        if (resetDeltaIdxsObj == null) {
+            Log.v(TAG, "onStartupTaskCompleteListener: Ignoring superseded StartupTask generation " + generation);
+            return;
+        }
+        mStartupTask = null;
+        if (mDestroyScheduled || mDestroyed) {
+            Log.i(TAG, "onStartupTaskCompleteListener: Executing deferred shutdown before daemon launch");
+            mDestroyScheduled = false;
+            shutdown(State.DISABLED, () -> {});
+            stopSelf();
+            return;
+        }
+        if (!mLastDeterminedShouldRun) {
+            Log.i(TAG, "onStartupTaskCompleteListener: Run conditions disabled during startup; stopping");
+            shutdown(State.DISABLED, () -> {});
+            return;
+        }
+        if (result == null || result.error != null || result.config == null) {
+            synchronized (mStateLock) {
+                if (mCurrentState != State.STARTING) {
+                    return;
+                }
+                onServiceStateChange(State.ERROR);
+            }
+            mNotificationHandler.showCrashedNotification(R.string.config_create_failed, true);
+            return;
+        }
+        mConfig = result.config;
+        boolean resetDeltaIdxs = resetDeltaIdxsObj;
 
          if (mApi == null) {
              mApi = new RestApi(
@@ -485,7 +548,7 @@ public class SyncthingService extends Service {
             return;
         }
         Log.e(TAG, "Authenticated REST initialization failed (" + reason + "); stopping daemon");
-        if (mDestroyScheduled) {
+        if (mDestroyScheduled || mDestroyed) {
             mDestroyScheduled = false;
             shutdown(State.DISABLED, () -> {});
             stopSelf();
@@ -508,11 +571,11 @@ public class SyncthingService extends Service {
             stateSnapshot = mCurrentState;
         }
         StartupLifecycleCoordinator.ExitDecision decision = mLifecycle.onMainProcessExit(
-                generation, stateSnapshot, exitCode, SystemClock.elapsedRealtime());
+                generation, stateSnapshot, exitCode, SystemClock.elapsedRealtime(), mLastDeterminedShouldRun);
         if (decision == StartupLifecycleCoordinator.ExitDecision.IGNORE) {
             return;
         }
-        if (mDestroyScheduled) {
+        if (mDestroyScheduled || mDestroyed) {
             Log.i(TAG, "onMainProcessExit: Completing deferred shutdown after daemon exit " + exitCode);
             mDestroyScheduled = false;
             shutdown(State.DISABLED, () -> {});
@@ -522,7 +585,15 @@ public class SyncthingService extends Service {
         switch (decision) {
             case RESTART:
                 Log.i(TAG, "Syncthing requested restart (exit code " + exitCode + "); restarting via confirmed shutdown");
-                shutdown(State.INIT, () -> launchStartupTask(false));
+                shutdown(State.INIT, () -> {
+                    if (mLastDeterminedShouldRun && !mDestroyScheduled && !mDestroyed) {
+                        launchStartupTask(false);
+                    } else {
+                        synchronized (mStateLock) {
+                            onServiceStateChange(State.DISABLED);
+                        }
+                    }
+                });
                 break;
             case CAP_EXHAUSTED_WITH_NOTIFICATION:
                 Log.e(TAG, "Syncthing restart rate limit exceeded; entering ERROR and showing crash notification");
@@ -572,7 +643,7 @@ public class SyncthingService extends Service {
          * If the service instance got an onDestroy() event while being in
          * State.STARTING we'll shut down the syncthing binary now.
          */
-        if (mDestroyScheduled) {
+        if (mDestroyScheduled || mDestroyed) {
             mDestroyScheduled = false;
             shutdown(State.DISABLED, () -> {});
             stopSelf();
@@ -597,6 +668,7 @@ public class SyncthingService extends Service {
     @Override
     public void onDestroy() {
         Log.v(TAG, "onDestroy");
+        mDestroyed = true;
         if (mRunConditionMonitor != null) {
             /**
              * Shut down the OnDeviceStateChangedListener so we won't get interrupted by run
@@ -693,12 +765,14 @@ public class SyncthingService extends Service {
             }
         }
         if (startupTaskIsRunning()) {
-            mStartupTask.cancel(true);
+            StartupTask taskToCancel = mStartupTask;
+            mStartupTask = null;
+            taskToCancel.cancel(true);
             Log.v(TAG, "Waiting for mStartupTask to finish after cancelling ...");
             try {
-                mStartupTask.get();
+                taskToCancel.get(2000, TimeUnit.MILLISECONDS);
             } catch (Exception e) { }
-            mStartupTask = null;
+            taskToCancel.awaitBackgroundExit(2000);
         }
         if (!shutdownConfirmed) {
             synchronized(mStateLock) {
