@@ -1,16 +1,21 @@
 package com.nutomic.syncthingandroid.http;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 
+import java.io.IOException;
 import java.io.StringReader;
+import java.math.BigDecimal;
 
 /**
- * Strict, whole-document JSON parsing helpers backed by Gson's {@link JsonReader}
- * in non-lenient mode. Rejects unquoted keys/strings, comments, and trailing tokens.
+ * Strict, whole-document JSON parsing helpers backed directly by Gson's {@link JsonReader}
+ * with {@code setLenient(false)}. Avoids {@code JsonParser.parseReader}, which temporarily
+ * enables lenient mode in Gson 2.10.x.
  */
 public final class StrictJson {
 
@@ -25,10 +30,9 @@ public final class StrictJson {
         if (input == null || input.trim().isEmpty()) {
             return null;
         }
-        try {
-            JsonReader reader = new JsonReader(new StringReader(input));
+        try (JsonReader reader = new JsonReader(new StringReader(input))) {
             reader.setLenient(false);
-            JsonElement element = JsonParser.parseReader(reader);
+            JsonElement element = readStrictElement(reader);
             if (element == null || element.isJsonNull()) {
                 return null;
             }
@@ -51,5 +55,41 @@ public final class StrictJson {
             return null;
         }
         return element.getAsJsonObject();
+    }
+
+    private static JsonElement readStrictElement(JsonReader reader) throws IOException {
+        JsonToken token = reader.peek();
+        switch (token) {
+            case BEGIN_OBJECT: {
+                JsonObject obj = new JsonObject();
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    String name = reader.nextName();
+                    obj.add(name, readStrictElement(reader));
+                }
+                reader.endObject();
+                return obj;
+            }
+            case BEGIN_ARRAY: {
+                JsonArray arr = new JsonArray();
+                reader.beginArray();
+                while (reader.hasNext()) {
+                    arr.add(readStrictElement(reader));
+                }
+                reader.endArray();
+                return arr;
+            }
+            case STRING:
+                return new JsonPrimitive(reader.nextString());
+            case NUMBER:
+                return new JsonPrimitive(new BigDecimal(reader.nextString()));
+            case BOOLEAN:
+                return new JsonPrimitive(reader.nextBoolean());
+            case NULL:
+                reader.nextNull();
+                return JsonNull.INSTANCE;
+            default:
+                throw new IOException("Unexpected JSON token: " + token);
+        }
     }
 }
