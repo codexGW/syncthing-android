@@ -494,12 +494,10 @@ public class MainActivity extends StateDialogActivity
             try {
                 switch (which) {
                     case DialogInterface.BUTTON_POSITIVE:
-                        restApi.setUsageReporting(true);
-                        restApi.saveConfigAndRestart();
+                        restApi.setUsageReporting(true, true, null);
                         break;
                     case DialogInterface.BUTTON_NEGATIVE:
-                        restApi.setUsageReporting(false);
-                        restApi.saveConfigAndRestart();
+                        restApi.setUsageReporting(false, true, null);
                         break;
                     case DialogInterface.BUTTON_NEUTRAL:
                         Uri uri = Uri.parse("https://data.syncthing.net");

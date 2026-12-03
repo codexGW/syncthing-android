@@ -7,7 +7,12 @@ import android.os.Handler;
 import android.os.Looper;
 import android.preference.PreferenceManager;
 import android.util.Log;
+import android.widget.Toast;
 
+import androidx.annotation.Nullable;
+
+import com.android.volley.Request;
+import com.android.volley.VolleyError;
 import com.google.common.base.Objects;
 import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableMap;
@@ -19,12 +24,13 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.nutomic.syncthingandroid.BuildConfig;
+import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.SyncthingApp;
 import com.nutomic.syncthingandroid.activities.ShareActivity;
 import com.nutomic.syncthingandroid.http.ApiRequest;
+import com.nutomic.syncthingandroid.http.ConfigRequest;
 import com.nutomic.syncthingandroid.http.GetRequest;
 import com.nutomic.syncthingandroid.http.PostRequest;
-import com.nutomic.syncthingandroid.http.PostConfigRequest;
 import com.nutomic.syncthingandroid.http.StrictJson;
 import com.nutomic.syncthingandroid.model.Config;
 import com.nutomic.syncthingandroid.model.Completion;
@@ -42,6 +48,7 @@ import com.nutomic.syncthingandroid.model.SystemVersion;
 
 import java.lang.reflect.Type;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Collections;
 import java.util.Comparator;
@@ -94,6 +101,11 @@ public class RestApi {
         void onResult(T t, R r);
     }
 
+    public interface OnConfigMutationListener {
+        void onSuccess();
+        void onError(String message);
+    }
+
     private final Context mContext;
     private final URL mUrl;
     private final String mApiKey;
@@ -122,6 +134,7 @@ public class RestApi {
 
     private final Handler mInitHandler = new Handler(Looper.getMainLooper());
     private final RestApiInitCoordinator mInitCoordinator;
+    private final ConfigMutationCoordinator mMutationCoordinator;
     private final Object mRequestTag = new Object();
     private final AtomicBoolean mShutdown = new AtomicBoolean(false);
 
@@ -179,6 +192,151 @@ public class RestApi {
         mOnApiInitFailedListener = initFailedListener;
         mOnConfigChangedListener = configListener;
         mInitCoordinator = createInitCoordinator();
+        mMutationCoordinator = createMutationCoordinator();
+    }
+
+    private ConfigMutationCoordinator createMutationCoordinator() {
+        ConfigMutationCoordinator.ConfigTransport transport = new ConfigMutationCoordinator.ConfigTransport() {
+            @Override
+            public ConfigMutationCoordinator.Cancellable get(
+                    String basePath,
+                    List<String> pathSegments,
+                    ConfigMutationCoordinator.ResponseCallback callback) {
+                ConfigRequest req = new ConfigRequest(mContext, mUrl, Request.Method.GET,
+                        basePath, pathSegments, mApiKey, null,
+                        callback::onSuccess,
+                        error -> callback.onError(formatVolleyError(error)),
+                        mRequestTag);
+                return req::cancel;
+            }
+
+            @Override
+            public ConfigMutationCoordinator.Cancellable post(
+                    String basePath,
+                    List<String> pathSegments,
+                    String jsonBody,
+                    ConfigMutationCoordinator.ResponseCallback callback) {
+                ConfigRequest req = new ConfigRequest(mContext, mUrl, Request.Method.POST,
+                        basePath, pathSegments, mApiKey, jsonBody,
+                        callback::onSuccess,
+                        error -> callback.onError(formatVolleyError(error)),
+                        mRequestTag);
+                return req::cancel;
+            }
+
+            @Override
+            public ConfigMutationCoordinator.Cancellable put(
+                    String basePath,
+                    List<String> pathSegments,
+                    String jsonBody,
+                    ConfigMutationCoordinator.ResponseCallback callback) {
+                ConfigRequest req = new ConfigRequest(mContext, mUrl, Request.Method.PUT,
+                        basePath, pathSegments, mApiKey, jsonBody,
+                        callback::onSuccess,
+                        error -> callback.onError(formatVolleyError(error)),
+                        mRequestTag);
+                return req::cancel;
+            }
+
+            @Override
+            public ConfigMutationCoordinator.Cancellable patch(
+                    String basePath,
+                    List<String> pathSegments,
+                    String jsonBody,
+                    ConfigMutationCoordinator.ResponseCallback callback) {
+                ConfigRequest req = new ConfigRequest(mContext, mUrl, Request.Method.PATCH,
+                        basePath, pathSegments, mApiKey, jsonBody,
+                        callback::onSuccess,
+                        error -> callback.onError(formatVolleyError(error)),
+                        mRequestTag);
+                return req::cancel;
+            }
+
+            @Override
+            public ConfigMutationCoordinator.Cancellable delete(
+                    String basePath,
+                    List<String> pathSegments,
+                    ConfigMutationCoordinator.ResponseCallback callback) {
+                ConfigRequest req = new ConfigRequest(mContext, mUrl, Request.Method.DELETE,
+                        basePath, pathSegments, mApiKey, null,
+                        callback::onSuccess,
+                        error -> callback.onError(formatVolleyError(error)),
+                        mRequestTag);
+                return req::cancel;
+            }
+
+            @Override
+            public ConfigMutationCoordinator.Cancellable normalizeDeviceId(
+                    String rawDeviceId,
+                    ConfigMutationCoordinator.ResponseCallback callback) {
+                GetRequest req = new GetRequest(mContext, mUrl, GetRequest.URI_DEVICEID, mApiKey,
+                        ImmutableMap.of("id", rawDeviceId != null ? rawDeviceId : ""),
+                        callback::onSuccess,
+                        error -> callback.onError(formatVolleyError(error)),
+                        mRequestTag, 0);
+                return req::cancel;
+            }
+        };
+
+        ConfigMutationCoordinator.Hooks hooks = new ConfigMutationCoordinator.Hooks() {
+            @Override
+            public void onMutationSucceeded(boolean restartRequired) {
+                if (mShutdown.get()) {
+                    return;
+                }
+                mOnConfigChangedListener.onConfigChanged();
+                if (restartRequired) {
+                    Intent intent = new Intent(mContext, SyncthingService.class)
+                            .setAction(SyncthingService.ACTION_RESTART);
+                    mContext.startService(intent);
+                } else {
+                    reloadConfig();
+                }
+            }
+
+            @Override
+            public void onReloadRequested() {
+                if (!mShutdown.get()) {
+                    reloadConfig();
+                }
+            }
+
+            @Override
+            public void onMutationFailed(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                if (mShutdown.get() || errorType == ConfigMutationCoordinator.ErrorType.CANCELLED) {
+                    return;
+                }
+                Log.w(TAG, "Config mutation failed (" + errorType + "): " + message);
+                int toastRes = (errorType == ConfigMutationCoordinator.ErrorType.CONFLICT)
+                        ? R.string.config_save_conflict
+                        : R.string.config_save_failed;
+                mInitHandler.post(() -> Toast.makeText(mContext, toastRes, Toast.LENGTH_LONG).show());
+            }
+        };
+
+        return new ConfigMutationCoordinator(transport, hooks);
+    }
+
+    private static String formatVolleyError(@Nullable VolleyError error) {
+        if (error == null) {
+            return "Unknown HTTP error";
+        }
+        if (error.networkResponse != null) {
+            String body = error.networkResponse.data != null
+                    ? new String(error.networkResponse.data, StandardCharsets.UTF_8).trim()
+                    : "";
+            if (!body.isEmpty()) {
+                return "HTTP " + error.networkResponse.statusCode + ": " + body;
+            }
+            return "HTTP " + error.networkResponse.statusCode;
+        }
+        return error.getMessage() != null ? error.getMessage() : error.toString();
+    }
+
+    private static String formatTimestamp() {
+        synchronized (dateFormat) {
+            return dateFormat.format(new Date());
+        }
     }
 
     private RestApiInitCoordinator createInitCoordinator() {
@@ -274,25 +432,56 @@ public class RestApi {
                 this::onReloadConfigComplete, null, mRequestTag, 5);
     }
 
+    interface ConfigConsumer {
+        void accept(Config config);
+    }
+
     private void onReloadConfigComplete(String result) {
         if (mShutdown.get()) {
             return;
         }
-        Config parsed = RestApiInitCoordinator.parseConfig(result, mLocalDeviceId);
+        Config parsed = applyReloadedConfig(result, mLocalDeviceId, cfg -> {
+            synchronized (mConfigLock) {
+                mConfig = cfg;
+            }
+            Log.v(TAG, "onReloadConfigComplete: Successfully parsed configuration.");
+            if (BuildConfig.DEBUG) {
+                Log.v(TAG, "mConfig.remoteIgnoredDevices = " + new Gson().toJson(cfg.remoteIgnoredDevices));
+            }
+            // Update cached device and folder information stored in the mCompletion model.
+            mCompletion.updateFromConfig(getDevices(true), getFolders());
+        }, () -> {
+            if (!mShutdown.get() && mOnConfigChangedListener != null) {
+                mOnConfigChangedListener.onConfigChanged();
+            }
+        });
         if (parsed == null) {
             Log.w(TAG, "onReloadConfigComplete: Ignoring malformed config response");
-            return;
         }
-        synchronized (mConfigLock) {
-            mConfig = parsed;
-        }
-        Log.v(TAG, "onReloadConfigComplete: Successfully parsed configuration.");
-        if (BuildConfig.DEBUG) {
-            Log.v(TAG, "mConfig.remoteIgnoredDevices = " + new Gson().toJson(parsed.remoteIgnoredDevices));
-        }
+    }
 
-        // Update cached device and folder information stored in the mCompletion model.
-        mCompletion.updateFromConfig(getDevices(true), getFolders());
+    /**
+     * Parses a reloaded {@code /rest/config} JSON payload, commits the refreshed config via
+     * {@code commitConfig}, and then invokes {@code onReloaded} so active UI screens (such as
+     * {@code SettingsActivity}) observe the updated cache and refresh displayed baselines.
+     */
+    @Nullable
+    static Config applyReloadedConfig(
+            String result,
+            String localDeviceId,
+            @Nullable ConfigConsumer commitConfig,
+            @Nullable Runnable onReloaded) {
+        Config parsed = RestApiInitCoordinator.parseConfig(result, localDeviceId);
+        if (parsed == null) {
+            return null;
+        }
+        if (commitConfig != null) {
+            commitConfig.accept(parsed);
+        }
+        if (onReloaded != null) {
+            onReloaded.run();
+        }
+        return parsed;
     }
 
     /**
@@ -400,25 +589,38 @@ public class RestApi {
      * in {@link EventProcessor#onEvent}.
      */
     public void ignoreDevice(String deviceId, String deviceName, String deviceAddress) {
-        synchronized (mConfigLock) {
-            // Check if the device has already been ignored.
-            for (RemoteIgnoredDevice remoteIgnoredDevice : mConfig.remoteIgnoredDevices) {
-                if (deviceId.equals(remoteIgnoredDevice.deviceID)) {
-                    // Device already ignored.
-                    Log.d(TAG, "Device already ignored [" + deviceId + "]");
-                    return;
-                }
-            }
-
-            RemoteIgnoredDevice remoteIgnoredDevice = new RemoteIgnoredDevice();
-            remoteIgnoredDevice.deviceID = deviceId;
-            remoteIgnoredDevice.address = deviceAddress;
-            remoteIgnoredDevice.name = deviceName;
-            remoteIgnoredDevice.time = dateFormat.format(new Date());
-            mConfig.remoteIgnoredDevices.add(remoteIgnoredDevice);
-            sendConfig();
-            Log.d(TAG, "Ignored device [" + deviceId + "]");
+        if (mShutdown.get() || deviceId == null || deviceId.isEmpty()) {
+            return;
         }
+        final String timestamp = formatTimestamp();
+        mMutationCoordinator.ignoreDevice(deviceId, deviceName, deviceAddress, timestamp,
+                new ConfigMutationCoordinator.MutationCallback() {
+                    @Override
+                    public void onSuccess() {
+                        synchronized (mConfigLock) {
+                            if (mConfig == null || mConfig.remoteIgnoredDevices == null) {
+                                return;
+                            }
+                            for (RemoteIgnoredDevice existing : mConfig.remoteIgnoredDevices) {
+                                if (deviceId.equals(existing.deviceID)) {
+                                    return;
+                                }
+                            }
+                            RemoteIgnoredDevice remoteIgnoredDevice = new RemoteIgnoredDevice();
+                            remoteIgnoredDevice.deviceID = deviceId;
+                            remoteIgnoredDevice.address = deviceAddress;
+                            remoteIgnoredDevice.name = deviceName;
+                            remoteIgnoredDevice.time = timestamp;
+                            mConfig.remoteIgnoredDevices.add(remoteIgnoredDevice);
+                        }
+                        Log.d(TAG, "Ignored device [" + deviceId + "]");
+                    }
+
+                    @Override
+                    public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                        Log.w(TAG, "Failed to ignore device [" + deviceId + "]: " + message);
+                    }
+                });
     }
 
     /**
@@ -427,53 +629,85 @@ public class RestApi {
      * in {@link EventProcessor#onEvent}.
      */
     public void ignoreFolder(String deviceId, String folderId, String folderLabel) {
-        synchronized (mConfigLock) {
-            for (Device device : mConfig.devices) {
-                if (deviceId.equals(device.deviceID)) {
-                    /**
-                     * Check if the folder has already been ignored.
-                     */
-                    for (IgnoredFolder ignoredFolder : device.ignoredFolders) {
-                        if (folderId.equals(ignoredFolder.id)) {
-                            // Folder already ignored.
-                            Log.d(TAG, "Folder [" + folderId + "] already ignored on device [" + deviceId + "]");
-                            return;
-                        }
-                    }
-
-                    /**
-                     * Ignore folder by moving its corresponding "pendingFolder" entry to
-                     * a newly created "ignoredFolder" entry.
-                     */
-                    IgnoredFolder ignoredFolder = new IgnoredFolder();
-                    ignoredFolder.id = folderId;
-                    ignoredFolder.label = folderLabel;
-                    ignoredFolder.time = dateFormat.format(new Date());
-                    device.ignoredFolders.add(ignoredFolder);
-                    if (BuildConfig.DEBUG) {
-                        Log.v(TAG, "device.ignoredFolders = " + new Gson().toJson(device.ignoredFolders));
-                    }
-                    sendConfig();
-                    Log.d(TAG, "Ignored folder [" + folderId + "] announced by device [" + deviceId + "]");
-
-                    // Given deviceId handled.
-                    break;
-                }
-            }
+        if (mShutdown.get() || deviceId == null || deviceId.isEmpty() || folderId == null || folderId.isEmpty()) {
+            return;
         }
+        final String timestamp = formatTimestamp();
+        mMutationCoordinator.ignoreFolder(deviceId, folderId, folderLabel, timestamp,
+                new ConfigMutationCoordinator.MutationCallback() {
+                    @Override
+                    public void onSuccess() {
+                        synchronized (mConfigLock) {
+                            if (mConfig == null || mConfig.devices == null) {
+                                return;
+                            }
+                            for (Device device : mConfig.devices) {
+                                if (deviceId.equals(device.deviceID)) {
+                                    for (IgnoredFolder existing : device.ignoredFolders) {
+                                        if (folderId.equals(existing.id)) {
+                                            return;
+                                        }
+                                    }
+                                    IgnoredFolder ignoredFolder = new IgnoredFolder();
+                                    ignoredFolder.id = folderId;
+                                    ignoredFolder.label = folderLabel;
+                                    ignoredFolder.time = timestamp;
+                                    device.ignoredFolders.add(ignoredFolder);
+                                    break;
+                                }
+                            }
+                        }
+                        Log.d(TAG, "Ignored folder [" + folderId + "] announced by device [" + deviceId + "]");
+                    }
+
+                    @Override
+                    public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                        Log.w(TAG, "Failed to ignore folder [" + folderId + "] on device [" + deviceId + "]: " + message);
+                    }
+                });
     }
 
     /**
-     * Undo ignoring devices and folders.
+     * Undo ignoring devices and folders atomically via {@code PUT /rest/config}.
      */
     public void undoIgnoredDevicesAndFolders() {
-        Log.d(TAG, "Undo ignoring devices and folders ...");
-        synchronized (mConfigLock) {
-            mConfig.remoteIgnoredDevices.clear();
-            for (Device device : mConfig.devices) {
-                device.ignoredFolders.clear();
-            }
+        undoIgnoredDevicesAndFolders(null);
+    }
+
+    public void undoIgnoredDevicesAndFolders(@Nullable OnConfigMutationListener listener) {
+        if (mShutdown.get()) {
+            return;
         }
+        Log.d(TAG, "Undo ignoring devices and folders ...");
+        mMutationCoordinator.undoIgnoredDevicesAndFolders(new ConfigMutationCoordinator.MutationCallback() {
+            @Override
+            public void onSuccess() {
+                synchronized (mConfigLock) {
+                    if (mConfig != null) {
+                        if (mConfig.remoteIgnoredDevices != null) {
+                            mConfig.remoteIgnoredDevices.clear();
+                        }
+                        if (mConfig.devices != null) {
+                            for (Device device : mConfig.devices) {
+                                if (device.ignoredFolders != null) {
+                                    device.ignoredFolders.clear();
+                                }
+                            }
+                        }
+                    }
+                }
+                if (listener != null) {
+                    mInitHandler.post(listener::onSuccess);
+                }
+            }
+
+            @Override
+            public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                if (listener != null) {
+                    mInitHandler.post(() -> listener.onError(message));
+                }
+            }
+        });
     }
 
     /**
@@ -486,39 +720,10 @@ public class RestApi {
             ImmutableMap.of("folder", folderId), null);
     }
 
-    /**
-     * Sends current config to Syncthing.
-     * Will result in a "ConfigSaved" event.
-     * EventProcessor will trigger this.reloadConfig().
-     */
-    private void sendConfig() {
-        String jsonConfig;
-        synchronized (mConfigLock) {
-            jsonConfig = new Gson().toJson(mConfig);
-        }
-        new PostConfigRequest(mContext, mUrl, mApiKey, jsonConfig, null);
-        mOnConfigChangedListener.onConfigChanged();
-    }
-
-    /**
-     * Sends current config and restarts Syncthing.
-     */
-    public void saveConfigAndRestart() {
-        String jsonConfig;
-        synchronized (mConfigLock) {
-            jsonConfig = new Gson().toJson(mConfig);
-        }
-        new PostConfigRequest(mContext, mUrl, mApiKey, jsonConfig, result -> {
-            Intent intent = new Intent(mContext, SyncthingService.class)
-                    .setAction(SyncthingService.ACTION_RESTART);
-            mContext.startService(intent);
-        });
-        mOnConfigChangedListener.onConfigChanged();
-    }
-
     public void shutdown() {
         mShutdown.set(true);
         mInitCoordinator.cancel();
+        mMutationCoordinator.shutdown();
         ApiRequest.cancelRequestsByTag(mRequestTag);
         mNotificationHandler.cancelRestartNotification();
     }
@@ -543,32 +748,104 @@ public class RestApi {
      * This is only used for new folder creation, see {@link FolderActivity}.
      */
     public void createFolder(Folder folder) {
-        synchronized (mConfigLock) {
-            // Add the new folder to the model.
-            mConfig.folders.add(folder);
-            // Send model changes to syncthing, does not require a restart.
-            sendConfig();
+        if (mShutdown.get() || folder == null) {
+            return;
         }
+        final Folder folderCopy = deepCopy(folder, Folder.class);
+        mMutationCoordinator.createFolder(folderCopy, new ConfigMutationCoordinator.MutationCallback() {
+            @Override
+            public void onSuccess() {
+                synchronized (mConfigLock) {
+                    if (mConfig != null && mConfig.folders != null) {
+                        removeFolderInternal(folderCopy.id);
+                        mConfig.folders.add(folderCopy);
+                    }
+                }
+            }
+
+            @Override
+            public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                Log.w(TAG, "Failed to create folder [" + folderCopy.id + "]: " + message);
+            }
+        });
     }
 
     public void updateFolder(Folder newFolder) {
+        updateFolder(null, newFolder);
+    }
+
+    public void updateFolder(@Nullable Folder baselineFolder, Folder newFolder) {
+        if (mShutdown.get() || newFolder == null || newFolder.id == null) {
+            return;
+        }
+        final Folder baselineCopy;
+        if (baselineFolder != null) {
+            baselineCopy = deepCopy(baselineFolder, Folder.class);
+        } else {
+            baselineCopy = findCachedFolderCopy(newFolder.id);
+        }
+        if (baselineCopy == null) {
+            Log.w(TAG, "updateFolder: Missing baseline for folder [" + newFolder.id + "]");
+            reloadConfig();
+            return;
+        }
+        final Folder editedCopy = deepCopy(newFolder, Folder.class);
+        mMutationCoordinator.updateFolder(baselineCopy, editedCopy,
+                new ConfigMutationCoordinator.MutationCallback() {
+                    @Override
+                    public void onSuccess() {
+                        synchronized (mConfigLock) {
+                            if (mConfig != null && mConfig.folders != null) {
+                                removeFolderInternal(editedCopy.id);
+                                mConfig.folders.add(editedCopy);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                        Log.w(TAG, "Failed to update folder [" + editedCopy.id + "]: " + message);
+                    }
+                });
+    }
+
+    private @Nullable Folder findCachedFolderCopy(String folderId) {
         synchronized (mConfigLock) {
-            removeFolderInternal(newFolder.id);
-            mConfig.folders.add(newFolder);
-            sendConfig();
+            if (mConfig == null || mConfig.folders == null) {
+                return null;
+            }
+            for (Folder f : mConfig.folders) {
+                if (f != null && folderId.equals(f.id)) {
+                    return deepCopy(f, Folder.class);
+                }
+            }
+            return null;
         }
     }
 
     public void removeFolder(String id) {
-        synchronized (mConfigLock) {
-            removeFolderInternal(id);
-            // mCompletion will be updated after the ConfigSaved event.
-            sendConfig();
-            // Remove saved data from share activity for this folder.
+        if (mShutdown.get() || id == null || id.isEmpty()) {
+            return;
         }
-        PreferenceManager.getDefaultSharedPreferences(mContext).edit()
-                .remove(ShareActivity.PREF_FOLDER_SAVED_SUBDIRECTORY+id)
-                .apply();
+        mMutationCoordinator.removeFolder(id, new ConfigMutationCoordinator.MutationCallback() {
+            @Override
+            public void onSuccess() {
+                synchronized (mConfigLock) {
+                    if (mConfig != null && mConfig.folders != null) {
+                        removeFolderInternal(id);
+                    }
+                }
+                // Remove saved data from share activity for this folder only after HTTP 2xx.
+                PreferenceManager.getDefaultSharedPreferences(mContext).edit()
+                        .remove(ShareActivity.PREF_FOLDER_SAVED_SUBDIRECTORY + id)
+                        .apply();
+            }
+
+            @Override
+            public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                Log.w(TAG, "Failed to remove folder [" + id + "]: " + message);
+            }
+        });
     }
 
     private void removeFolderInternal(String id) {
@@ -622,28 +899,141 @@ public class RestApi {
     }
 
     public void addDevice(Device device, OnResultListener1<String> errorListener) {
-        normalizeDeviceId(device.deviceID, normalizedId -> {
-            synchronized (mConfigLock) {
-                mConfig.devices.add(device);
-                sendConfig();
+        if (mShutdown.get() || device == null) {
+            return;
+        }
+        final Device deviceCopy = deepCopy(device, Device.class);
+        final String[] normalizedHolder = new String[1];
+        mMutationCoordinator.addDeviceNormalized(deviceCopy,
+                new ConfigMutationCoordinator.DeviceAddCallback() {
+                    @Override
+                    public void onDeviceIdNormalized(String normalizedId) {
+                        normalizedHolder[0] = normalizedId;
+                        deviceCopy.deviceID = normalizedId;
+                    }
+
+                    @Override
+                    public void onValidationError(String validationError) {
+                        if (errorListener != null && !mShutdown.get()) {
+                            mInitHandler.post(() -> errorListener.onResult(validationError));
+                        }
+                    }
+
+                    @Override
+                    public void onSuccess() {
+                        String normalizedId = normalizedHolder[0] != null ? normalizedHolder[0] : deviceCopy.deviceID;
+                        synchronized (mConfigLock) {
+                            if (mConfig != null && mConfig.devices != null) {
+                                removeDeviceInternal(normalizedId);
+                                mConfig.devices.add(deviceCopy);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                        Log.w(TAG, "Failed to add device [" + deviceCopy.deviceID + "]: " + message);
+                    }
+                });
+    }
+
+    public @Nullable Folder getDefaultFolder() {
+        synchronized (mConfigLock) {
+            if (mConfig == null || mConfig.defaults == null || mConfig.defaults.folder == null) {
+                return null;
             }
-        }, errorListener);
+            return deepCopy(mConfig.defaults.folder, Folder.class);
+        }
     }
 
     public void editDevice(Device newDevice) {
+        editDevice(null, newDevice, null);
+    }
+
+    public void editDevice(@Nullable Device baselineDevice, Device newDevice) {
+        editDevice(baselineDevice, newDevice, null);
+    }
+
+    public void editDevice(
+            @Nullable Device baselineDevice,
+            Device newDevice,
+            @Nullable OnConfigMutationListener listener) {
+        if (mShutdown.get() || newDevice == null || newDevice.deviceID == null) {
+            return;
+        }
+        final Device baselineCopy;
+        if (baselineDevice != null) {
+            baselineCopy = deepCopy(baselineDevice, Device.class);
+        } else {
+            baselineCopy = findCachedDeviceCopy(newDevice.deviceID);
+        }
+        if (baselineCopy == null) {
+            Log.w(TAG, "editDevice: Missing baseline for device [" + newDevice.deviceID + "]");
+            reloadConfig();
+            if (listener != null) {
+                mInitHandler.post(() -> listener.onError("Missing baseline for device"));
+            }
+            return;
+        }
+        final Device editedCopy = deepCopy(newDevice, Device.class);
+        mMutationCoordinator.editDevice(baselineCopy, editedCopy,
+                new ConfigMutationCoordinator.MutationCallback() {
+                    @Override
+                    public void onSuccess() {
+                        synchronized (mConfigLock) {
+                            if (mConfig != null && mConfig.devices != null) {
+                                removeDeviceInternal(editedCopy.deviceID);
+                                mConfig.devices.add(editedCopy);
+                            }
+                        }
+                        if (listener != null && !mShutdown.get()) {
+                            mInitHandler.post(listener::onSuccess);
+                        }
+                    }
+
+                    @Override
+                    public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                        Log.w(TAG, "Failed to edit device [" + editedCopy.deviceID + "]: " + message);
+                        if (listener != null && !mShutdown.get()) {
+                            mInitHandler.post(() -> listener.onError(message));
+                        }
+                    }
+                });
+    }
+
+    private @Nullable Device findCachedDeviceCopy(String deviceId) {
         synchronized (mConfigLock) {
-            removeDeviceInternal(newDevice.deviceID);
-            mConfig.devices.add(newDevice);
-            sendConfig();
+            if (mConfig == null || mConfig.devices == null) {
+                return null;
+            }
+            for (Device d : mConfig.devices) {
+                if (d != null && deviceId.equals(d.deviceID)) {
+                    return deepCopy(d, Device.class);
+                }
+            }
+            return null;
         }
     }
 
     public void removeDevice(String deviceId) {
-        synchronized (mConfigLock) {
-            removeDeviceInternal(deviceId);
-            // mCompletion will be updated after the ConfigSaved event.
-            sendConfig();
+        if (mShutdown.get() || deviceId == null || deviceId.isEmpty()) {
+            return;
         }
+        mMutationCoordinator.removeDevice(deviceId, new ConfigMutationCoordinator.MutationCallback() {
+            @Override
+            public void onSuccess() {
+                synchronized (mConfigLock) {
+                    if (mConfig != null && mConfig.devices != null) {
+                        removeDeviceInternal(deviceId);
+                    }
+                }
+            }
+
+            @Override
+            public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                Log.w(TAG, "Failed to remove device [" + deviceId + "]: " + message);
+            }
+        });
     }
 
     private void removeDeviceInternal(String deviceId) {
@@ -671,11 +1061,59 @@ public class RestApi {
         }
     }
 
-    public void editSettings(Config.Gui newGui, Options newOptions) {
-        synchronized (mConfigLock) {
-            mConfig.gui = newGui;
-            mConfig.options = newOptions;
+    public boolean hasSettingsChanges(
+            @Nullable Config.Gui baselineGui,
+            @Nullable Config.Gui editedGui,
+            @Nullable Options baselineOptions,
+            @Nullable Options editedOptions) {
+        return ConfigJsonPatcher.hasGuiChanges(baselineGui, editedGui)
+                || ConfigJsonPatcher.hasOptionsChanges(baselineOptions, editedOptions);
+    }
+
+    public void saveSettings(
+            @Nullable Config.Gui baselineGui,
+            @Nullable Config.Gui editedGui,
+            @Nullable Options baselineOptions,
+            @Nullable Options editedOptions,
+            boolean restartAfterSuccess,
+            @Nullable OnConfigMutationListener listener) {
+        if (mShutdown.get()) {
+            return;
         }
+        final Config.Gui baseGuiCopy = baselineGui != null ? deepCopy(baselineGui, Config.Gui.class) : null;
+        final Config.Gui editGuiCopy = editedGui != null ? deepCopy(editedGui, Config.Gui.class) : null;
+        final Options baseOptCopy = baselineOptions != null ? deepCopy(baselineOptions, Options.class) : null;
+        final Options editOptCopy = editedOptions != null ? deepCopy(editedOptions, Options.class) : null;
+        final boolean guiChanged = ConfigJsonPatcher.hasGuiChanges(baseGuiCopy, editGuiCopy);
+        final boolean optionsChanged = ConfigJsonPatcher.hasOptionsChanges(baseOptCopy, editOptCopy);
+
+        mMutationCoordinator.saveSettings(
+                baseGuiCopy, editGuiCopy, baseOptCopy, editOptCopy, restartAfterSuccess,
+                new ConfigMutationCoordinator.MutationCallback() {
+                    @Override
+                    public void onSuccess() {
+                        synchronized (mConfigLock) {
+                            if (mConfig != null) {
+                                if (guiChanged && editGuiCopy != null) {
+                                    mConfig.gui = editGuiCopy;
+                                }
+                                if (optionsChanged && editOptCopy != null) {
+                                    mConfig.options = editOptCopy;
+                                }
+                            }
+                        }
+                        if (listener != null) {
+                            mInitHandler.post(listener::onSuccess);
+                        }
+                    }
+
+                    @Override
+                    public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                        if (listener != null) {
+                            mInitHandler.post(() -> listener.onError(message));
+                        }
+                    }
+                });
     }
 
     /**
@@ -805,14 +1243,24 @@ public class RestApi {
                                    OnResultListener1<String> errorListener) {
         new GetRequest(mContext, mUrl, GetRequest.URI_DEVICEID, mApiKey,
                 ImmutableMap.of("id", id), result -> {
-            JsonObject json = new JsonParser().parse(result).getAsJsonObject();
+            JsonObject json = StrictJson.parseObject(result);
+            if (json == null) {
+                if (errorListener != null) {
+                    errorListener.onResult("Invalid device ID validation response");
+                }
+                return;
+            }
             JsonElement normalizedId = json.get("id");
             JsonElement error = json.get("error");
-            if (normalizedId != null)
+            if (normalizedId != null && normalizedId.isJsonPrimitive() && normalizedId.getAsJsonPrimitive().isString())
                 listener.onResult(normalizedId.getAsString());
-            if (error != null)
+            if (error != null && error.isJsonPrimitive() && error.getAsJsonPrimitive().isString() && errorListener != null)
                 errorListener.onResult(error.getAsString());
-        });
+        }, error -> {
+            if (errorListener != null) {
+                errorListener.onResult(formatVolleyError(error));
+            }
+        }, mRequestTag, 0);
     }
 
 
@@ -838,25 +1286,53 @@ public class RestApi {
         return mUrl;
     }
 
+    public int getUrVersionMax() {
+        return mUrVersionMax != null ? mUrVersionMax : 3;
+    }
+
     public Boolean isUsageReportingDecided() {
         Options options = getOptions();
         if (options == null) {
             Log.e(TAG, "isUsageReportingDecided called while options == null");
             return true;
         }
-        return options.isUsageReportingDecided(mUrVersionMax);
+        return options.isUsageReportingDecided(getUrVersionMax());
     }
 
-    public void setUsageReporting(Boolean acceptUsageReporting) {
-        Options options = getOptions();
-        if (options == null) {
+    public void setUsageReporting(boolean acceptUsageReporting, boolean restartAfterSuccess,
+                                  @Nullable OnConfigMutationListener listener) {
+        if (mShutdown.get()) {
+            return;
+        }
+        Options baseline = getOptions();
+        if (baseline == null) {
             Log.e(TAG, "setUsageReporting called while options == null");
             return;
         }
-        options.urAccepted = acceptUsageReporting ? mUrVersionMax : Options.USAGE_REPORTING_DENIED;
-        synchronized (mConfigLock) {
-            mConfig.options = options;
-        }
+        final int newUrAccepted = acceptUsageReporting
+                ? getUrVersionMax()
+                : Options.USAGE_REPORTING_DENIED;
+        mMutationCoordinator.setUsageReporting(baseline, newUrAccepted, restartAfterSuccess,
+                new ConfigMutationCoordinator.MutationCallback() {
+                    @Override
+                    public void onSuccess() {
+                        synchronized (mConfigLock) {
+                            if (mConfig != null && mConfig.options != null) {
+                                mConfig.options.urAccepted = newUrAccepted;
+                            }
+                        }
+                        if (listener != null) {
+                            mInitHandler.post(listener::onSuccess);
+                        }
+                    }
+
+                    @Override
+                    public void onError(ConfigMutationCoordinator.ErrorType errorType, String message) {
+                        if (listener != null) {
+                            mInitHandler.post(() -> listener.onError(message));
+                        }
+                    }
+                });
     }
 
 }

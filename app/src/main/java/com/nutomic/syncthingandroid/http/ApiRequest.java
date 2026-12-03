@@ -10,14 +10,16 @@ import android.widget.ImageView;
 
 import com.android.volley.AuthFailureError;
 import com.android.volley.DefaultRetryPolicy;
+import com.android.volley.NetworkResponse;
 import com.android.volley.Request;
 import com.android.volley.RequestQueue;
+import com.android.volley.Response;
 import com.android.volley.VolleyError;
+import com.android.volley.toolbox.HttpHeaderParser;
 import com.android.volley.toolbox.HurlStack;
 import com.android.volley.toolbox.ImageRequest;
 import com.android.volley.toolbox.StringRequest;
 import com.android.volley.toolbox.Volley;
-import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableMap;
 import com.nutomic.syncthingandroid.service.Constants;
 
@@ -25,10 +27,14 @@ import java.io.File;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyManagementException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -105,11 +111,22 @@ public abstract class ApiRequest {
     }
 
     Uri buildUri(Map<String, String> params) {
+        return buildUri(null, params);
+    }
+
+    Uri buildUri(@Nullable List<String> extraPathSegments, @Nullable Map<String, String> params) {
         Uri.Builder uriBuilder = Uri.parse(mUrl.toString())
                 .buildUpon()
                 .path(mPath);
-        for (Map.Entry<String, String> entry : params.entrySet()) {
-            uriBuilder.appendQueryParameter(entry.getKey(), entry.getValue());
+        if (extraPathSegments != null) {
+            for (String segment : extraPathSegments) {
+                uriBuilder.appendPath(segment);
+            }
+        }
+        if (params != null) {
+            for (Map.Entry<String, String> entry : params.entrySet()) {
+                uriBuilder.appendQueryParameter(entry.getKey(), entry.getValue());
+            }
         }
         return uriBuilder.build();
     }
@@ -119,7 +136,7 @@ public abstract class ApiRequest {
      */
     void connect(int requestMethod, Uri uri, @Nullable String requestBody,
                  @Nullable OnSuccessListener listener, @Nullable OnErrorListener errorListener) {
-        connect(requestMethod, uri, requestBody, listener, errorListener, null, 5);
+        connect(requestMethod, uri, requestBody, null, listener, errorListener, null, 5);
     }
 
     /**
@@ -128,8 +145,74 @@ public abstract class ApiRequest {
     Request<?> connect(int requestMethod, Uri uri, @Nullable String requestBody,
                        @Nullable OnSuccessListener listener, @Nullable OnErrorListener errorListener,
                        @Nullable Object requestTag, int maxRetries) {
-        Log.v(TAG, "Performing request to " + uri.toString());
-        StringRequest request = new StringRequest(requestMethod, uri.toString(), reply -> {
+        return connect(requestMethod, uri, requestBody, null, listener, errorListener, requestTag, maxRetries);
+    }
+
+    /**
+     * Decodes a Volley response body using an explicit {@code Content-Type} charset parameter
+     * when present, and otherwise defaults to UTF-8 (matching RFC 8259 JSON, where Syncthing
+     * omits {@code ; charset=utf-8} and Volley's default {@code ISO-8859-1} would corrupt
+     * non-ASCII Unicode text).
+     */
+    public static String decodeResponseBody(@Nullable byte[] data, @Nullable Map<String, String> headers) {
+        if (data == null || data.length == 0) {
+            return "";
+        }
+        String charsetName = parseExplicitCharset(headers);
+        if (charsetName != null) {
+            try {
+                return new String(data, Charset.forName(charsetName));
+            } catch (Exception ignored) {
+                // Fall back to UTF-8 below if an unsupported charset token was sent.
+            }
+        }
+        return new String(data, StandardCharsets.UTF_8);
+    }
+
+    @Nullable
+    private static String parseExplicitCharset(@Nullable Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) {
+            return null;
+        }
+        String contentType = null;
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey() != null && "content-type".equalsIgnoreCase(entry.getKey())) {
+                contentType = entry.getValue();
+                break;
+            }
+        }
+        if (contentType == null || contentType.isEmpty()) {
+            return null;
+        }
+        String[] params = contentType.split(";");
+        for (int i = 1; i < params.length; i++) {
+            String param = params[i].trim();
+            int eq = param.indexOf('=');
+            if (eq > 0 && "charset".equalsIgnoreCase(param.substring(0, eq).trim())) {
+                String value = param.substring(eq + 1).trim();
+                if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+                    value = value.substring(1, value.length() - 1).trim();
+                }
+                if (!value.isEmpty()) {
+                    return value.toUpperCase(Locale.US);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Builds the UTF-8-defaulting {@link StringRequest} used by {@link #connect}.
+     * Package-visible for pure-JVM unit testing of response charset decoding.
+     */
+    StringRequest createStringRequest(
+            int requestMethod,
+            String urlString,
+            @Nullable String requestBody,
+            @Nullable String bodyContentType,
+            @Nullable OnSuccessListener listener,
+            @Nullable OnErrorListener errorListener) {
+        return new StringRequest(requestMethod, urlString, reply -> {
             if (listener != null) {
                 listener.onSuccess(reply);
             }
@@ -137,9 +220,15 @@ public abstract class ApiRequest {
             if (errorListener != null) {
                 errorListener.onError(error);
             } else {
-                Log.w(TAG, "Request to " + uri + " failed, " + error.getMessage());
+                Log.w(TAG, "Request to " + urlString + " failed, " + error.getMessage());
             }
         }) {
+            @Override
+            protected Response<String> parseNetworkResponse(NetworkResponse response) {
+                String parsed = decodeResponseBody(response.data, response.headers);
+                return Response.success(parsed, HttpHeaderParser.parseCacheHeaders(response));
+            }
+
             @Override
             public Map<String, String> getHeaders() throws AuthFailureError {
                 if (mApiKey == null || mApiKey.isEmpty()) {
@@ -149,10 +238,33 @@ public abstract class ApiRequest {
             }
 
             @Override
+            public String getBodyContentType() {
+                if (bodyContentType != null) {
+                    return bodyContentType;
+                }
+                return super.getBodyContentType();
+            }
+
+            @Override
             public byte[] getBody() throws AuthFailureError {
-                return Optional.fromNullable(requestBody).transform(String::getBytes).orNull();
+                if (requestBody == null) {
+                    return null;
+                }
+                return requestBody.getBytes(StandardCharsets.UTF_8);
             }
         };
+    }
+
+    /**
+     * Opens the connection with an optional body Content-Type, cancellation tag, and explicit Volley retry count.
+     */
+    Request<?> connect(int requestMethod, Uri uri, @Nullable String requestBody,
+                       @Nullable String bodyContentType,
+                       @Nullable OnSuccessListener listener, @Nullable OnErrorListener errorListener,
+                       @Nullable Object requestTag, int maxRetries) {
+        Log.v(TAG, "Performing request to " + uri.toString());
+        StringRequest request = createStringRequest(
+                requestMethod, uri.toString(), requestBody, bodyContentType, listener, errorListener);
 
         // Some requests seem to be slow or fail, make sure this doesn't break the app
         // (eg if an event request fails, new event requests won't be triggered).

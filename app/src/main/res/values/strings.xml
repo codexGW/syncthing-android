@@ -461,13 +461,22 @@
     <!-- Toast shown after config was successfully exported -->
     <string name="config_export_successful">Config was exported to %1$s</string>
 
+    <!-- Toast shown when config export fails -->
+    <string name="config_export_failed">Config export failed</string>
+
     <string name="import_config">Import Configuration</string>
 
     <!-- Toast shown after config was successfully imported -->
     <string name="config_imported_successful">Config was imported</string>
 
-    <!-- Toast shown after config was successfully imported -->
+    <!-- Toast shown after config import fails -->
     <string name="config_import_failed">Config import failed, make sure files are in %1$s</string>
+
+    <!-- Toast shown when saving a config change fails -->
+    <string name="config_save_failed">Failed to save Syncthing configuration</string>
+
+    <!-- Toast shown when a concurrent edit conflicts with saving a config change -->
+    <string name="config_save_conflict">Configuration changed elsewhere; reloaded latest settings</string>
 
     <!-- Title for the preference to set STTRACE parameters -->
     <string name="sttrace_title">STTRACE Options</string>

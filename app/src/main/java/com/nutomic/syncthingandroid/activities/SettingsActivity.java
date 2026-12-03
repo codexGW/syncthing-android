@@ -1,5 +1,6 @@
 package com.nutomic.syncthingandroid.activities;
 
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -24,6 +25,7 @@ import android.widget.Toast;
 import com.google.common.base.Joiner;
 import com.google.common.base.Splitter;
 import com.google.common.collect.Iterables;
+import com.google.gson.Gson;
 import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.SyncthingApp;
 import com.nutomic.syncthingandroid.model.Config;
@@ -40,6 +42,7 @@ import com.nutomic.syncthingandroid.views.WifiSsidPreference;
 import java.lang.ref.WeakReference;
 import java.security.InvalidParameterException;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
 
 import javax.inject.Inject;
@@ -86,6 +89,171 @@ public class SettingsActivity extends SyncthingActivity {
                         .setMessage(R.string.sync_only_wifi_ssids_location_permission_rejected_dialog_content)
                         .setPositiveButton(android.R.string.ok, null).show();
             }
+        }
+    }
+
+    /**
+     * Pure-JVM state holder for Syncthing preferences inside {@link SettingsFragment}.
+     * Preserves unsaved edits and their original baselines across background {@code ACTIVE}
+     * refreshes, and keeps the displayed local-device baseline so concurrent external renames
+     * surface as conflicts rather than being silently overwritten.
+     */
+    public static final class SettingsBuffer {
+        private static final Gson GSON = new Gson();
+
+        public Options baselineOptions;
+        public Options editedOptions;
+        public Config.Gui baselineGui;
+        public Config.Gui editedGui;
+        public Device baselineLocalDevice;
+        boolean pendingLocalDeviceReload = false;
+        final Set<String> dirtyKeys = new HashSet<>();
+
+        public boolean hasInitializedConfig() {
+            return baselineOptions != null && editedOptions != null
+                    && baselineGui != null && editedGui != null;
+        }
+
+        /**
+         * Refreshes clean fields from cache while preserving dirty fields and their original
+         * baselines. Returns {@code true} when {@link #baselineLocalDevice} was initialized or
+         * reloaded from {@code freshLocalDevice} so the UI can update the displayed name.
+         */
+        public boolean applyRefresh(
+                @Nullable Options freshOptions,
+                @Nullable Config.Gui freshGui,
+                @Nullable Device freshLocalDevice,
+                @Nullable String openDialogKey) {
+            boolean localDeviceUpdated = false;
+            if (freshLocalDevice != null
+                    && (baselineLocalDevice == null
+                            || (pendingLocalDeviceReload && !"deviceName".equals(openDialogKey)))) {
+                baselineLocalDevice = copyDevice(freshLocalDevice);
+                pendingLocalDeviceReload = false;
+                localDeviceUpdated = true;
+            }
+            if (freshOptions == null || freshGui == null) {
+                return localDeviceUpdated;
+            }
+            if (!hasInitializedConfig()) {
+                baselineOptions = copyOptions(freshOptions);
+                editedOptions = copyOptions(freshOptions);
+                baselineGui = copyGui(freshGui);
+                editedGui = copyGui(freshGui);
+                return localDeviceUpdated;
+            }
+            if (!isProtected("listenAddresses", openDialogKey)) {
+                baselineOptions.listenAddresses = cloneStringArray(freshOptions.listenAddresses);
+                editedOptions.listenAddresses = cloneStringArray(freshOptions.listenAddresses);
+            }
+            if (!isProtected("maxRecvKbps", openDialogKey)) {
+                baselineOptions.maxRecvKbps = freshOptions.maxRecvKbps;
+                editedOptions.maxRecvKbps = freshOptions.maxRecvKbps;
+            }
+            if (!isProtected("maxSendKbps", openDialogKey)) {
+                baselineOptions.maxSendKbps = freshOptions.maxSendKbps;
+                editedOptions.maxSendKbps = freshOptions.maxSendKbps;
+            }
+            if (!isProtected("natEnabled", openDialogKey)) {
+                baselineOptions.natEnabled = freshOptions.natEnabled;
+                editedOptions.natEnabled = freshOptions.natEnabled;
+            }
+            if (!isProtected("localAnnounceEnabled", openDialogKey)) {
+                baselineOptions.localAnnounceEnabled = freshOptions.localAnnounceEnabled;
+                editedOptions.localAnnounceEnabled = freshOptions.localAnnounceEnabled;
+            }
+            if (!isProtected("globalAnnounceEnabled", openDialogKey)) {
+                baselineOptions.globalAnnounceEnabled = freshOptions.globalAnnounceEnabled;
+                editedOptions.globalAnnounceEnabled = freshOptions.globalAnnounceEnabled;
+            }
+            if (!isProtected("relaysEnabled", openDialogKey)) {
+                baselineOptions.relaysEnabled = freshOptions.relaysEnabled;
+                editedOptions.relaysEnabled = freshOptions.relaysEnabled;
+            }
+            if (!isProtected("globalAnnounceServers", openDialogKey)) {
+                baselineOptions.globalAnnounceServers = cloneStringArray(freshOptions.globalAnnounceServers);
+                editedOptions.globalAnnounceServers = cloneStringArray(freshOptions.globalAnnounceServers);
+            }
+            if (!isProtected("urAccepted", openDialogKey)) {
+                baselineOptions.urAccepted = freshOptions.urAccepted;
+                editedOptions.urAccepted = freshOptions.urAccepted;
+            }
+            if (!isProtected("address", openDialogKey)) {
+                baselineGui.address = freshGui.address;
+                editedGui.address = freshGui.address;
+            }
+            return localDeviceUpdated;
+        }
+
+        boolean isProtected(String key, @Nullable String openDialogKey) {
+            return dirtyKeys.contains(key) || key.equals(openDialogKey);
+        }
+
+        void markDirty(String key) {
+            dirtyKeys.add(key);
+        }
+
+        boolean hasDirtyConfig() {
+            return !dirtyKeys.isEmpty();
+        }
+
+        void clearDirty() {
+            dirtyKeys.clear();
+        }
+
+        @Nullable
+        public Device captureDeviceRenameBaseline(@Nullable Device fallbackCurrentDevice) {
+            if (baselineLocalDevice != null) {
+                return copyDevice(baselineLocalDevice);
+            }
+            return fallbackCurrentDevice != null ? copyDevice(fallbackCurrentDevice) : null;
+        }
+
+        public void onLocalDeviceRenameSucceeded(@Nullable Device updatedDevice) {
+            if (updatedDevice != null) {
+                baselineLocalDevice = copyDevice(updatedDevice);
+            }
+            pendingLocalDeviceReload = false;
+        }
+
+        /**
+         * Handles a failed/conflicted local-device rename. If {@code currentCachedDevice} already
+         * reflects a refreshed server name different from {@code baselineAttempted}, applies it
+         * immediately and returns {@code true}; otherwise marks the local device to refresh when
+         * the asynchronous config reload delivers its {@code ACTIVE} notification.
+         */
+        public boolean onLocalDeviceRenameFailed(
+                @Nullable Device baselineAttempted,
+                @Nullable Device currentCachedDevice) {
+            if (currentCachedDevice != null && baselineAttempted != null
+                    && !Objects.equals(currentCachedDevice.name, baselineAttempted.name)) {
+                baselineLocalDevice = copyDevice(currentCachedDevice);
+                pendingLocalDeviceReload = false;
+                return true;
+            }
+            pendingLocalDeviceReload = true;
+            return false;
+        }
+
+        public void resetLocalDeviceBaseline(@Nullable Device freshLocalDevice) {
+            baselineLocalDevice = freshLocalDevice != null ? copyDevice(freshLocalDevice) : null;
+            pendingLocalDeviceReload = false;
+        }
+
+        public static Options copyOptions(Options src) {
+            return GSON.fromJson(GSON.toJson(src), Options.class);
+        }
+
+        public static Config.Gui copyGui(Config.Gui src) {
+            return GSON.fromJson(GSON.toJson(src), Config.Gui.class);
+        }
+
+        public static Device copyDevice(Device src) {
+            return GSON.fromJson(GSON.toJson(src), Device.class);
+        }
+
+        private static String[] cloneStringArray(@Nullable String[] src) {
+            return src != null ? src.clone() : null;
         }
     }
 
@@ -141,10 +309,15 @@ public class SettingsActivity extends SyncthingActivity {
         private SyncthingService mSyncthingService;
         private RestApi mApi;
 
+        private final SettingsBuffer mSettingsBuffer = new SettingsBuffer();
         private Options mOptions;
         private Config.Gui mGui;
+        private Options mBaselineOptions;
+        private Config.Gui mBaselineGui;
+        private boolean mDeviceNameDisplayed = false;
 
-        private Boolean mPendingConfig = false;
+        private boolean mPendingSyncthingConfig = false;
+        private boolean mPendingAppRestart = false;
 
         /**
          * Indicates if run conditions were changed and need to be
@@ -334,22 +507,68 @@ public class SettingsActivity extends SyncthingActivity {
                 return;
 
             mSyncthingVersion.setSummary(mApi.getVersion());
-            mOptions = mApi.getOptions();
-            mGui = mApi.getGui();
+            String openDialogKey = findOpenEditDialogKey();
+            boolean localDeviceUpdated = mSettingsBuffer.applyRefresh(
+                    mApi.getOptions(),
+                    mApi.getGui(),
+                    mApi.getLocalDevice(),
+                    openDialogKey);
+            mOptions = mSettingsBuffer.editedOptions;
+            mGui = mSettingsBuffer.editedGui;
+            mBaselineOptions = mSettingsBuffer.baselineOptions;
+            mBaselineGui = mSettingsBuffer.baselineGui;
 
             Joiner joiner = Joiner.on(", ");
-            mDeviceName.setText(mApi.getLocalDevice().name);
-            mListenAddresses.setText(joiner.join(mOptions.listenAddresses));
-            mMaxRecvKbps.setText(Integer.toString(mOptions.maxRecvKbps));
-            mMaxSendKbps.setText(Integer.toString(mOptions.maxSendKbps));
-            mNatEnabled.setChecked(mOptions.natEnabled);
-            mLocalAnnounceEnabled.setChecked(mOptions.localAnnounceEnabled);
-            mGlobalAnnounceEnabled.setChecked(mOptions.globalAnnounceEnabled);
-            mRelaysEnabled.setChecked(mOptions.relaysEnabled);
-            mGlobalAnnounceServers.setText(joiner.join(mOptions.globalAnnounceServers));
-            mAddress.setText(mGui.address);
-            mApi.getSystemInfo(systemInfo ->
-                    mUrAccepted.setChecked(mOptions.isUsageReportingAccepted(systemInfo.urVersionMax)));
+            if ((localDeviceUpdated || !mDeviceNameDisplayed)
+                    && mSettingsBuffer.baselineLocalDevice != null
+                    && !"deviceName".equals(openDialogKey)) {
+                mDeviceName.setText(mSettingsBuffer.baselineLocalDevice.name);
+                mDeviceNameDisplayed = true;
+            }
+            if (!mSettingsBuffer.isProtected("listenAddresses", openDialogKey)) {
+                mListenAddresses.setText(joiner.join(mOptions.listenAddresses));
+            }
+            if (!mSettingsBuffer.isProtected("maxRecvKbps", openDialogKey)) {
+                mMaxRecvKbps.setText(Integer.toString(mOptions.maxRecvKbps));
+            }
+            if (!mSettingsBuffer.isProtected("maxSendKbps", openDialogKey)) {
+                mMaxSendKbps.setText(Integer.toString(mOptions.maxSendKbps));
+            }
+            if (!mSettingsBuffer.isProtected("natEnabled", openDialogKey)) {
+                mNatEnabled.setChecked(mOptions.natEnabled);
+            }
+            if (!mSettingsBuffer.isProtected("localAnnounceEnabled", openDialogKey)) {
+                mLocalAnnounceEnabled.setChecked(mOptions.localAnnounceEnabled);
+            }
+            if (!mSettingsBuffer.isProtected("globalAnnounceEnabled", openDialogKey)) {
+                mGlobalAnnounceEnabled.setChecked(mOptions.globalAnnounceEnabled);
+            }
+            if (!mSettingsBuffer.isProtected("relaysEnabled", openDialogKey)) {
+                mRelaysEnabled.setChecked(mOptions.relaysEnabled);
+            }
+            if (!mSettingsBuffer.isProtected("globalAnnounceServers", openDialogKey)) {
+                mGlobalAnnounceServers.setText(joiner.join(mOptions.globalAnnounceServers));
+            }
+            if (!mSettingsBuffer.isProtected("address", openDialogKey)) {
+                mAddress.setText(mGui.address);
+            }
+            if (!mSettingsBuffer.isProtected("urAccepted", openDialogKey)) {
+                mUrAccepted.setChecked(mOptions.isUsageReportingAccepted(mApi.getUrVersionMax()));
+            }
+        }
+
+        @Nullable
+        private String findOpenEditDialogKey() {
+            EditTextPreference[] editPrefs = new EditTextPreference[]{
+                    mDeviceName, mListenAddresses, mMaxRecvKbps, mMaxSendKbps,
+                    mGlobalAnnounceServers, mAddress
+            };
+            for (EditTextPreference pref : editPrefs) {
+                if (pref != null && pref.getDialog() != null && pref.getDialog().isShowing()) {
+                    return pref.getKey();
+                }
+            }
+            return null;
         }
 
         @Override
@@ -405,10 +624,29 @@ public class SettingsActivity extends SyncthingActivity {
             Splitter splitter = Splitter.on(",").trimResults().omitEmptyStrings();
             switch (preference.getKey()) {
                 case "deviceName":
-                    Device localDevice = mApi.getLocalDevice();
+                    Device baselineDevice = mSettingsBuffer.captureDeviceRenameBaseline(mApi.getLocalDevice());
+                    if (baselineDevice == null) {
+                        return false;
+                    }
+                    Device localDevice = SettingsBuffer.copyDevice(baselineDevice);
                     localDevice.name = (String) o;
-                    mApi.editDevice(localDevice);
-                    break;
+                    mApi.editDevice(baselineDevice, localDevice, new RestApi.OnConfigMutationListener() {
+                        @Override
+                        public void onSuccess() {
+                            mSettingsBuffer.onLocalDeviceRenameSucceeded(localDevice);
+                        }
+
+                        @Override
+                        public void onError(String message) {
+                            Device currentCached = mApi != null ? mApi.getLocalDevice() : null;
+                            if (mSettingsBuffer.onLocalDeviceRenameFailed(baselineDevice, currentCached)
+                                    && isAdded() && mDeviceName != null
+                                    && (mDeviceName.getDialog() == null || !mDeviceName.getDialog().isShowing())) {
+                                mDeviceName.setText(mSettingsBuffer.baselineLocalDevice.name);
+                            }
+                        }
+                    });
+                    return true;
                 case "listenAddresses":
                     mOptions.listenAddresses = Iterables.toArray(splitter.split((String) o), String.class);
                     break;
@@ -453,17 +691,15 @@ public class SettingsActivity extends SyncthingActivity {
                     mGui.address = (String) o;
                     break;
                 case "urAccepted":
-                    mApi.getSystemInfo(systemInfo -> {
-                        mOptions.urAccepted = ((boolean) o)
-                                ? systemInfo.urVersionMax
-                                : Options.USAGE_REPORTING_DENIED;
-                    });
+                    mOptions.urAccepted = ((boolean) o)
+                            ? mApi.getUrVersionMax()
+                            : Options.USAGE_REPORTING_DENIED;
                     break;
                 default: throw new InvalidParameterException();
             }
 
-            mApi.editSettings(mGui, mOptions);
-            mPendingConfig = true;
+            mSettingsBuffer.markDirty(preference.getKey());
+            mPendingSyncthingConfig = true;
             return true;
         }
 
@@ -471,15 +707,35 @@ public class SettingsActivity extends SyncthingActivity {
         public void onStop() {
             if (mSyncthingService != null) {
                 mNotificationHandler.updatePersistentNotification(mSyncthingService);
-                if (mPendingConfig) {
-                    if (mApi != null &&
-                            mSyncthingService.getCurrentState() != SyncthingService.State.DISABLED) {
-                        mApi.saveConfigAndRestart();
-                        mPendingConfig = false;
+                boolean canMutate = mApi != null
+                        && mSyncthingService.getCurrentState() != SyncthingService.State.DISABLED;
+                boolean hasSyncthingChanges = mPendingSyncthingConfig
+                        && canMutate
+                        && mApi.hasSettingsChanges(mBaselineGui, mGui, mBaselineOptions, mOptions);
+                if (hasSyncthingChanges) {
+                    mApi.saveSettings(mBaselineGui, mGui, mBaselineOptions, mOptions, true, null);
+                    mPendingSyncthingConfig = false;
+                    mSettingsBuffer.clearDirty();
+                    mPendingAppRestart = false;
+                } else if (mPendingAppRestart) {
+                    if (mSyncthingService.getCurrentState() == SyncthingService.State.ACTIVE
+                            || mSyncthingService.getCurrentState() == SyncthingService.State.STARTING) {
+                        Context context = getActivity();
+                        if (context != null) {
+                            context.startService(new Intent(context, SyncthingService.class)
+                                    .setAction(SyncthingService.ACTION_RESTART));
+                        }
                     }
+                    mPendingAppRestart = false;
+                    mPendingSyncthingConfig = false;
+                    mSettingsBuffer.clearDirty();
+                } else {
+                    mPendingSyncthingConfig = false;
+                    mSettingsBuffer.clearDirty();
                 }
                 if (mPendingRunConditions) {
                     mSyncthingService.evaluateRunConditions();
+                    mPendingRunConditions = false;
                 }
             }
             super.onStop();
@@ -493,11 +749,11 @@ public class SettingsActivity extends SyncthingActivity {
         public boolean onPreferenceChange(Preference preference, Object o) {
             switch (preference.getKey()) {
                 case Constants.PREF_DEBUG_FACILITIES_ENABLED:
-                    mPendingConfig = true;
+                    mPendingAppRestart = true;
                     break;
                 case Constants.PREF_ENVIRONMENT_VARIABLES:
                     if (((String) o).matches("^(\\w+=[\\w:/\\.]+)?( \\w+=[\\w:/\\.]+)*$")) {
-                        mPendingConfig = true;
+                        mPendingAppRestart = true;
                     }
                     else {
                         Toast.makeText(getActivity(), R.string.toast_invalid_environment_variables, Toast.LENGTH_SHORT)
@@ -506,18 +762,18 @@ public class SettingsActivity extends SyncthingActivity {
                     }
                     break;
                 case Constants.PREF_USE_WAKE_LOCK:
-                    mPendingConfig = true;
+                    mPendingAppRestart = true;
                     break;
                 case Constants.PREF_USE_TOR:
                     mSocksProxyAddress.setEnabled(!(Boolean) o);
                     mHttpProxyAddress.setEnabled(!(Boolean) o);
-                    mPendingConfig = true;
+                    mPendingAppRestart = true;
                     break;
                 case Constants.PREF_SOCKS_PROXY_ADDRESS:
                     if (o.toString().trim().equals(mPreferences.getString(Constants.PREF_SOCKS_PROXY_ADDRESS, "")))
                         return false;
                     if (handleSocksProxyPreferenceChange(preference, o.toString().trim())) {
-                        mPendingConfig = true;
+                        mPendingAppRestart = true;
                     } else {
                         return false;
                     }
@@ -526,7 +782,7 @@ public class SettingsActivity extends SyncthingActivity {
                     if (o.toString().trim().equals(mPreferences.getString(Constants.PREF_HTTP_PROXY_ADDRESS, "")))
                         return false;
                     if (handleHttpProxyPreferenceChange(preference, o.toString().trim())) {
-                        mPendingConfig = true;
+                        mPendingAppRestart = true;
                     } else {
                         return false;
                     }
@@ -554,17 +810,22 @@ public class SettingsActivity extends SyncthingActivity {
                         new TestRootTask(this).execute();
                     } else {
                         new Thread(() -> Util.fixAppDataPermissions(getActivity())).start();
-                        mPendingConfig = true;
+                        mPendingAppRestart = true;
                     }
                     return true;
                 case KEY_EXPORT_CONFIG:
                     Util.getAlertDialogBuilder(getActivity())
                             .setMessage(R.string.dialog_confirm_export)
                             .setPositiveButton(android.R.string.yes, (dialog, which) -> {
-                                        mSyncthingService.exportConfig();
-                                        Toast.makeText(getActivity(),
-                                                getString(R.string.config_export_successful,
-                                                Constants.EXPORT_PATH), Toast.LENGTH_LONG).show();
+                                        if (mSyncthingService != null && mSyncthingService.exportConfig()) {
+                                            Toast.makeText(getActivity(),
+                                                    getString(R.string.config_export_successful,
+                                                    Constants.EXPORT_PATH), Toast.LENGTH_LONG).show();
+                                        } else {
+                                            Toast.makeText(getActivity(),
+                                                    R.string.config_export_failed,
+                                                    Toast.LENGTH_LONG).show();
+                                        }
                                     })
                             .setNegativeButton(android.R.string.no, null)
                             .show();
@@ -573,17 +834,24 @@ public class SettingsActivity extends SyncthingActivity {
                     Util.getAlertDialogBuilder(getActivity())
                             .setMessage(R.string.dialog_confirm_import)
                             .setPositiveButton(android.R.string.yes, (dialog, which) -> {
-                                        if (mSyncthingService.importConfig()) {
-                                            Toast.makeText(getActivity(),
-                                                    getString(R.string.config_imported_successful),
-                                                    Toast.LENGTH_SHORT).show();
-                                            // No need to restart, as we shutdown to import the config, and
-                                            // then have to start Syncthing again.
-                                        } else {
-                                            Toast.makeText(getActivity(),
-                                                    getString(R.string.config_import_failed,
+                                        final Context appContext = getActivity().getApplicationContext();
+                                        if (mSyncthingService == null) {
+                                            Toast.makeText(appContext,
+                                                    appContext.getString(R.string.config_import_failed,
                                                     Constants.EXPORT_PATH), Toast.LENGTH_LONG).show();
+                                            return;
                                         }
+                                        mSyncthingService.importConfig(success -> {
+                                            if (success) {
+                                                Toast.makeText(appContext,
+                                                        appContext.getString(R.string.config_imported_successful),
+                                                        Toast.LENGTH_SHORT).show();
+                                            } else {
+                                                Toast.makeText(appContext,
+                                                        appContext.getString(R.string.config_import_failed,
+                                                        Constants.EXPORT_PATH), Toast.LENGTH_LONG).show();
+                                            }
+                                        });
                                     })
                             .setNegativeButton(android.R.string.no, null)
                             .show();
@@ -592,17 +860,27 @@ public class SettingsActivity extends SyncthingActivity {
                     Util.getAlertDialogBuilder(getActivity())
                             .setMessage(R.string.undo_ignored_devices_folders_question)
                             .setPositiveButton(android.R.string.yes, (dialog, which) -> {
+                                final Context appContext = getActivity().getApplicationContext();
                                 if (mApi == null) {
-                                    Toast.makeText(getActivity(),
-                                            getString(R.string.generic_error) + getString(R.string.syncthing_disabled_title),
+                                    Toast.makeText(appContext,
+                                            appContext.getString(R.string.generic_error)
+                                                    + appContext.getString(R.string.syncthing_disabled_title),
                                             Toast.LENGTH_SHORT).show();
                                     return;
                                 }
-                                mApi.undoIgnoredDevicesAndFolders();
-                                mPendingConfig = true;
-                                Toast.makeText(getActivity(),
-                                        getString(R.string.undo_ignored_devices_folders_done),
-                                        Toast.LENGTH_SHORT).show();
+                                mApi.undoIgnoredDevicesAndFolders(new RestApi.OnConfigMutationListener() {
+                                    @Override
+                                    public void onSuccess() {
+                                        Toast.makeText(appContext,
+                                                appContext.getString(R.string.undo_ignored_devices_folders_done),
+                                                Toast.LENGTH_SHORT).show();
+                                    }
+
+                                    @Override
+                                    public void onError(String message) {
+                                        // User-visible error toast is already shown by RestApi's mutation hook.
+                                    }
+                                });
                             })
                             .setNegativeButton(android.R.string.no, null)
                             .show();
@@ -665,7 +943,7 @@ public class SettingsActivity extends SyncthingActivity {
                     return;
                 }
                 if (haveRoot) {
-                    settingsFragment.mPendingConfig = true;
+                    settingsFragment.mPendingAppRestart = true;
                     settingsFragment.mUseRoot.setChecked(true);
                 } else {
                     Toast.makeText(settingsFragment.getActivity(), R.string.toast_root_denied, Toast.LENGTH_SHORT)

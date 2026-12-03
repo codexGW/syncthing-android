@@ -47,7 +47,16 @@ jobs:
             -v "$PWD:/mnt" \
             -w /mnt \
             st-android-builder:ci \
-            ./gradlew --no-daemon buildNative lintDebug testDebugUnitTest assembleDebug assembleRelease
+            bash -euo pipefail -c '
+              (
+                cd syncthing/src/github.com/syncthing/syncthing
+                CGO_ENABLED=1 EXTRA_LDFLAGS="-checklinkname=0" \
+                  go run build.go -no-upgrade -build-out /tmp/syncthing-host build
+              )
+              SYNCTHING_LIVE_CORE_BIN=/tmp/syncthing-host \
+                ./gradlew --no-daemon -DSYNCTHING_LIVE_CORE_BIN=/tmp/syncthing-host \
+                buildNative lintDebug testDebugUnitTest assembleDebug assembleRelease
+            '
 
       - name: Verify packaged APKs (ELF, ABI, manifest, and packaging gate)
         run: |

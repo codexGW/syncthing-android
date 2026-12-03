@@ -73,6 +73,9 @@ public class FolderActivity extends SyncthingActivity
 
     private static final String IS_SHOWING_DELETE_DIALOG = "DELETE_FOLDER_DIALOG_STATE";
     private static final String IS_SHOW_DISCARD_DIALOG = "DISCARD_FOLDER_DIALOG_STATE";
+    private static final String IS_TEMPLATE_APPLIED = "TEMPLATE_APPLIED_STATE";
+    private static final String IS_EXTRA_DEVICE_ID_APPLIED = "EXTRA_DEVICE_ID_APPLIED_STATE";
+    private static final String TYPE_BEFORE_READONLY_FORCE = "TYPE_BEFORE_READONLY_FORCE_STATE";
 
     private static final int FILE_VERSIONING_DIALOG_REQUEST = 3454;
     private static final int PULL_ORDER_DIALOG_REQUEST = 3455;
@@ -83,6 +86,7 @@ public class FolderActivity extends SyncthingActivity
     private static final String IGNORE_FILE_NAME = ".stignore";
 
     private Folder mFolder;
+    private Folder mBaselineFolder;
     private Uri mFolderUri = null;
     // Indicates the result of the write test to mFolder.path on dialog init or after a path change.
     Boolean mCanWriteToPath = false;
@@ -91,6 +95,9 @@ public class FolderActivity extends SyncthingActivity
 
     private boolean mIsCreateMode;
     private boolean mFolderNeedsToUpdate = false;
+    private boolean mTemplateApplied = false;
+    private boolean mExtraDeviceIdApplied = false;
+    private String mTypeBeforeReadonlyForce = null;
 
     private Dialog mDeleteDialog;
     private Dialog mDiscardDialog;
@@ -150,9 +157,15 @@ public class FolderActivity extends SyncthingActivity
         findViewById(R.id.versioningContainer).setOnClickListener(v -> showVersioningDialog());
         binding.editIgnores.setOnClickListener(v -> editIgnores());
 
+        if (savedInstanceState != null) {
+            mExtraDeviceIdApplied = savedInstanceState.getBoolean(IS_EXTRA_DEVICE_ID_APPLIED, false);
+            mTypeBeforeReadonlyForce = savedInstanceState.getString(TYPE_BEFORE_READONLY_FORCE, null);
+        }
+
         if (mIsCreateMode) {
             if (savedInstanceState != null) {
                 mFolder = new Gson().fromJson(savedInstanceState.getString("folder"), Folder.class);
+                mTemplateApplied = savedInstanceState.getBoolean(IS_TEMPLATE_APPLIED, false);
                 if (savedInstanceState.getBoolean(IS_SHOW_DISCARD_DIALOG)){
                     showDiscardDialog();
                 }
@@ -306,9 +319,13 @@ public class FolderActivity extends SyncthingActivity
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(IS_SHOWING_DELETE_DIALOG, mDeleteDialog != null && mDeleteDialog.isShowing());
+        outState.putBoolean(IS_EXTRA_DEVICE_ID_APPLIED, mExtraDeviceIdApplied);
+        outState.putString(TYPE_BEFORE_READONLY_FORCE, mTypeBeforeReadonlyForce);
         Util.dismissDialogSafe(mDeleteDialog, this);
 
         if (mIsCreateMode){
+            outState.putString("folder", new Gson().toJson(mFolder));
+            outState.putBoolean(IS_TEMPLATE_APPLIED, mTemplateApplied);
             outState.putBoolean(IS_SHOW_DISCARD_DIALOG, mDiscardDialog != null && mDiscardDialog.isShowing());
             Util.dismissDialogSafe(mDiscardDialog, this);
         }
@@ -332,7 +349,12 @@ public class FolderActivity extends SyncthingActivity
             return;
         }
 
-        if (!mIsCreateMode) {
+        if (mIsCreateMode) {
+            if (!mTemplateApplied && !mFolderNeedsToUpdate) {
+                applyDefaultFolderTemplate(getApi().getDefaultFolder());
+                mTemplateApplied = true;
+            }
+        } else if (mFolder == null || !mFolderNeedsToUpdate) {
             List<Folder> folders = getApi().getFolders();
             String passedId = getIntent().getStringExtra(EXTRA_FOLDER_ID);
             mFolder = null;
@@ -347,11 +369,15 @@ public class FolderActivity extends SyncthingActivity
                 finish();
                 return;
             }
+            Gson gson = new Gson();
+            mBaselineFolder = gson.fromJson(gson.toJson(mFolder), Folder.class);
             checkWriteAndUpdateUI();
         }
-        if (getIntent().hasExtra(EXTRA_DEVICE_ID)) {
-            mFolder.addDevice(getIntent().getStringExtra(EXTRA_DEVICE_ID));
-            mFolderNeedsToUpdate = true;
+        if (!mExtraDeviceIdApplied && getIntent().hasExtra(EXTRA_DEVICE_ID)) {
+            if (applyExtraDeviceIdOnce(mFolder, getIntent().getStringExtra(EXTRA_DEVICE_ID), false)) {
+                mFolderNeedsToUpdate = true;
+            }
+            mExtraDeviceIdApplied = true;
         }
 
         attemptToApplyVersioningConfig();
@@ -514,6 +540,7 @@ public class FolderActivity extends SyncthingActivity
             updateVersioning(data.getExtras());
         } else if (resultCode == Activity.RESULT_OK && requestCode == FOLDER_TYPE_DIALOG_REQUEST) {
             mFolder.type = data.getStringExtra(FolderTypeDialogActivity.EXTRA_RESULT_FOLDER_TYPE);
+            mTypeBeforeReadonlyForce = null;
             updateFolderTypeDescription();
             mFolderNeedsToUpdate = true;
         } else if (resultCode == Activity.RESULT_OK && requestCode == PULL_ORDER_DIALOG_REQUEST) {
@@ -538,28 +565,64 @@ public class FolderActivity extends SyncthingActivity
          * Access level readwrite: folder can be configured "sendonly" or "sendreceive".
          */
         mCanWriteToPath = Util.nativeBinaryCanWriteToPath(FolderActivity.this, mFolder.path);
+        mTypeBeforeReadonlyForce = resolveTypeForPathWritability(
+                mFolder, mCanWriteToPath, mTypeBeforeReadonlyForce);
         if (mCanWriteToPath) {
             binding.accessExplanationView.setText(R.string.folder_path_readwrite);
             binding.folderType.setEnabled(true);
             binding.editIgnores.setEnabled(true);
-            if (mIsCreateMode) {
-                /**
-                 * Suggest folder type FOLDER_TYPE_SEND_RECEIVE for folders to be created
-                 * because the user most probably intentionally chose a special folder like
-                 * "[storage]/Android/data/com.nutomic.syncthingandroid/files"
-                 * or enabled root mode thus having write access.
-                 */
-                mFolder.type = Constants.FOLDER_TYPE_SEND_RECEIVE;
-                updateFolderTypeDescription();
-            }
+            updateFolderTypeDescription();
         } else {
-            // Force "sendonly" folder.
+            // Force "sendonly" folder when the chosen path is read-only.
             binding.accessExplanationView.setText(R.string.folder_path_readonly);
             binding.folderType.setEnabled(false);
             binding.editIgnores.setEnabled(false);
-            mFolder.type = Constants.FOLDER_TYPE_SEND_ONLY;
             updateFolderTypeDescription();
         }
+    }
+
+    /**
+     * Adjusts {@code folder.type} for path writability without clobbering a template or
+     * user-selected type (such as {@code sendonly} or {@code receiveonly}) when choosing a
+     * writable path. Restores the prior type if a previous read-only path temporarily forced
+     * {@code sendonly}.
+     *
+     * @return Updated {@code typeBeforeReadonlyForce} token to keep across subsequent path picks.
+     */
+    public static String resolveTypeForPathWritability(
+            Folder folder, boolean canWriteToPath, String typeBeforeReadonlyForce) {
+        if (folder == null) {
+            return typeBeforeReadonlyForce;
+        }
+        if (canWriteToPath) {
+            if (typeBeforeReadonlyForce != null && !typeBeforeReadonlyForce.isEmpty()) {
+                folder.type = typeBeforeReadonlyForce;
+            } else if (folder.type == null || folder.type.isEmpty()) {
+                folder.type = Constants.FOLDER_TYPE_SEND_RECEIVE;
+            }
+            return null;
+        }
+        String savedType = (typeBeforeReadonlyForce != null && !typeBeforeReadonlyForce.isEmpty())
+                ? typeBeforeReadonlyForce
+                : folder.type;
+        folder.type = Constants.FOLDER_TYPE_SEND_ONLY;
+        return savedType;
+    }
+
+    /**
+     * Applies a share-notification {@link #EXTRA_DEVICE_ID} selection at most once so subsequent
+     * {@code ACTIVE} refreshes never re-check a peer the user explicitly unchecked.
+     */
+    public static boolean applyExtraDeviceIdOnce(
+            Folder folder, String extraDeviceId, boolean alreadyApplied) {
+        if (alreadyApplied || folder == null || extraDeviceId == null || extraDeviceId.isEmpty()) {
+            return false;
+        }
+        if (folder.getDevice(extraDeviceId) == null) {
+            folder.addDevice(extraDeviceId);
+            return true;
+        }
+        return false;
     }
 
     private String generateRandomFolderId() {
@@ -594,6 +657,51 @@ public class FolderActivity extends SyncthingActivity
         mFolder.versioning = new Folder.Versioning();
     }
 
+    /**
+     * Populates a new folder's editable fields from Syncthing's {@code defaults.folder} template
+     * so peer share switches and versioning reflect what the core template specifies, allowing the
+     * user to explicitly uncheck peers or change versioning before creating the folder.
+     */
+    public static void applyDefaultFolderTemplate(Folder target, Folder defaultFolder) {
+        if (target == null || defaultFolder == null) {
+            return;
+        }
+        target.fsWatcherEnabled = defaultFolder.fsWatcherEnabled;
+        if (defaultFolder.fsWatcherDelayS > 0) {
+            target.fsWatcherDelayS = defaultFolder.fsWatcherDelayS;
+        }
+        if (defaultFolder.rescanIntervalS >= 0) {
+            target.rescanIntervalS = defaultFolder.rescanIntervalS;
+        }
+        target.paused = defaultFolder.paused;
+        if (defaultFolder.type != null && !defaultFolder.type.isEmpty()) {
+            target.type = defaultFolder.type;
+        }
+        if (defaultFolder.order != null && !defaultFolder.order.isEmpty()) {
+            target.order = defaultFolder.order;
+        }
+        if (defaultFolder.versioning != null) {
+            Folder.Versioning v = new Folder.Versioning();
+            v.type = defaultFolder.versioning.type != null ? defaultFolder.versioning.type : "";
+            if (defaultFolder.versioning.params != null) {
+                v.params.putAll(defaultFolder.versioning.params);
+            }
+            target.versioning = v;
+        }
+        if (defaultFolder.getDevices() != null) {
+            for (Folder.Device d : defaultFolder.getDevices()) {
+                if (d != null && d.deviceID != null && !d.deviceID.isEmpty()
+                        && target.getDevice(d.deviceID) == null) {
+                    target.addDevice(d.deviceID);
+                }
+            }
+        }
+    }
+
+    private void applyDefaultFolderTemplate(Folder defaultFolder) {
+        applyDefaultFolderTemplate(mFolder, defaultFolder);
+    }
+
     private void addEmptyDeviceListView() {
         int height = (int) TypedValue.applyDimension(COMPLEX_UNIT_DIP, 48, getResources().getDisplayMetrics());
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP_CONTENT, height);
@@ -618,12 +726,12 @@ public class FolderActivity extends SyncthingActivity
     }
 
     private void updateFolder() {
-        if (!mIsCreateMode) {
-            /**
-             * RestApi is guaranteed not to be null as {@link onServiceStateChange}
-             * immediately finishes this activity if SyncthingService shuts down.
-             */
-            getApi().updateFolder(mFolder);
+        if (!mIsCreateMode && mFolder != null) {
+            RestApi api = getApi();
+            if (api != null) {
+                api.updateFolder(mBaselineFolder, mFolder);
+                mFolderNeedsToUpdate = false;
+            }
         }
     }
 
@@ -662,6 +770,7 @@ public class FolderActivity extends SyncthingActivity
 
         if (type.equals("none")){
             mVersioning = new Folder.Versioning();
+            mVersioning.type = "";
         } else {
             for (String key : arguments.keySet()) {
                 mVersioning.params.put(key, arguments.getString(key));

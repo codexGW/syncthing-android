@@ -128,6 +128,10 @@ public class Folder {
         return null;
     }
 
+    public List<Device> getDevices() {
+        return devices;
+    }
+
     public void removeDevice(String deviceId) {
         for (Iterator<Device> it = devices.iterator(); it.hasNext();) {
             String currentId = it.next().deviceID;
