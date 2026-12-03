@@ -533,7 +533,12 @@ public class SyncthingService extends Service {
             if (mSyncthingRunnableThread != null) {
                 Log.v(TAG, "Waiting for mSyncthingRunnableThread to finish after killSyncthing ...");
                 try {
-                    mSyncthingRunnableThread.join();
+                    mSyncthingRunnableThread.join(10000);
+                    if (mSyncthingRunnableThread.isAlive()) {
+                        Log.w(TAG, "mSyncthingRunnableThread still alive after join timeout; retrying killSyncthing");
+                        mSyncthingRunnable.killSyncthing();
+                        mSyncthingRunnableThread.join(5000);
+                    }
                 } catch (InterruptedException e) {
                     Log.w(TAG, "mSyncthingRunnableThread InterruptedException");
                 }
@@ -541,6 +546,10 @@ public class SyncthingService extends Service {
                 mSyncthingRunnableThread = null;
             }
             mSyncthingRunnable = null;
+        } else {
+            // Clean up any verified orphan Syncthing process owned by this package/profile
+            // even on a fresh service instance before mSyncthingRunnable is created.
+            SyncthingRunnable.killOrphanSyncthing(this, mPreferences);
         }
         if (startupTaskIsRunning()) {
             mStartupTask.cancel(true);

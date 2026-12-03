@@ -39,13 +39,60 @@ fi
 AAPT2="${BUILD_TOOLS_DIR}/aapt2"
 ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
 
-NDK_HOME="${ANDROID_NDK_HOME:-}"
-if [ -z "$NDK_HOME" ]; then
-  if [ -z "${NDK_VERSION:-}" ]; then
-    echo "ERROR: ANDROID_NDK_HOME or NDK_VERSION must be set" >&2
-    exit 1
-  fi
-  NDK_HOME="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_BUILD_GRADLE="${SCRIPT_DIR}/../build.gradle.kts"
+
+# Resolve pinned NDK version consistently with root build.gradle.kts and validate source.properties
+PINNED_NDK_VERSION=""
+if [ -f "$ROOT_BUILD_GRADLE" ]; then
+  PINNED_NDK_VERSION="$(python3 - "$ROOT_BUILD_GRADLE" <<'PY'
+import re, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    m = re.search(r'set\(\s*"ndkVersionShared"\s*,\s*"([^"]+)"\s*\)', fh.read())
+print(m.group(1) if m else "")
+PY
+)"
+fi
+
+ENV_NDK_VERSION="${NDK_VERSION:-}"
+if [ -n "$PINNED_NDK_VERSION" ] && [ -n "$ENV_NDK_VERSION" ] && [ "$ENV_NDK_VERSION" != "$PINNED_NDK_VERSION" ]; then
+  echo "ERROR: NDK_VERSION (${ENV_NDK_VERSION}) disagrees with root build.gradle.kts ndkVersionShared (${PINNED_NDK_VERSION})" >&2
+  exit 1
+fi
+
+EXPECTED_NDK_VERSION="${PINNED_NDK_VERSION:-${ENV_NDK_VERSION}}"
+if [ -z "$EXPECTED_NDK_VERSION" ]; then
+  echo "ERROR: Could not determine pinned NDK version from build.gradle.kts or NDK_VERSION" >&2
+  exit 1
+fi
+
+if [ -n "${ANDROID_NDK_HOME:-}" ]; then
+  NDK_HOME="${ANDROID_NDK_HOME}"
+else
+  NDK_HOME="${ANDROID_HOME}/ndk/${EXPECTED_NDK_VERSION}"
+fi
+
+NDK_PROPS="${NDK_HOME}/source.properties"
+if [ ! -f "$NDK_PROPS" ]; then
+  echo "ERROR: NDK source.properties not found at: ${NDK_PROPS}" >&2
+  exit 1
+fi
+ACTUAL_NDK_VERSION="$(python3 - "$NDK_PROPS" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if line.startswith("Pkg.Revision"):
+            parts = line.split("=", 1)
+            if len(parts) == 2:
+                print(parts[1].strip())
+                sys.exit(0)
+print("")
+PY
+)"
+if [ "$ACTUAL_NDK_VERSION" != "$EXPECTED_NDK_VERSION" ]; then
+  echo "ERROR: NDK at ${NDK_HOME} has Pkg.Revision=${ACTUAL_NDK_VERSION:-<missing>}, expected pinned NDK ${EXPECTED_NDK_VERSION}" >&2
+  exit 1
 fi
 
 case "$(uname -s)" in
@@ -67,21 +114,12 @@ echo "=== Verifying APK: ${APK_PATH} ==="
 echo "Expected package: ${EXPECTED_PACKAGE}"
 echo "Expected label:   ${EXPECTED_LABEL}"
 echo "Expected ABIs:    ${EXPECTED_ABIS_RAW}"
+echo "Pinned NDK:       ${EXPECTED_NDK_VERSION} (${NDK_HOME})"
 echo "Using aapt2:      ${AAPT2}"
 echo "Using readelf:    ${READELF}"
 
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
-
-# Extract all packaged native libraries from the APK
-set +e
-unzip -q -o "$APK_PATH" "lib/*/*.so" -d "$TMPDIR"
-UNZIP_RC=$?
-set -e
-if [ "$UNZIP_RC" -ne 0 ]; then
-  echo "ERROR: Failed to extract lib/*/*.so from ${APK_PATH} (unzip exit ${UNZIP_RC})" >&2
-  exit 1
-fi
 
 BADGING_FILE="${TMPDIR}/aapt2-badging.txt"
 XMLTREE_FILE="${TMPDIR}/aapt2-xmltree.txt"
@@ -95,12 +133,12 @@ unzip -v "$APK_PATH" > "$UNZIP_LIST_FILE"
 
 python3 - "$APK_PATH" "$EXPECTED_PACKAGE" "$EXPECTED_LABEL" "$EXPECTED_ABIS_RAW" \
   "$TMPDIR" "$READELF" "$BADGING_FILE" "$XMLTREE_FILE" "$UNZIP_LIST_FILE" <<'PY'
-import glob
 import os
 import re
 import shutil
 import subprocess
 import sys
+import zipfile
 
 (
     apk_path,
@@ -130,6 +168,13 @@ EXPECTED_MACHINES = {
     "x86": "Intel 80386",
 }
 
+EXPECTED_INTERPRETERS = {
+    "arm64-v8a": "/system/bin/linker64",
+    "armeabi-v7a": "/system/bin/linker",
+    "x86_64": "/system/bin/linker64",
+    "x86": "/system/bin/linker",
+}
+
 errors = []
 
 
@@ -157,21 +202,54 @@ for tok in raw_tokens:
 
 expected_abis_sorted = sorted(expected_abis)
 
-# 2. Verify extracted lib/*/*.so and exact ABI set
-so_paths = sorted(glob.glob(os.path.join(tmpdir, "lib", "*", "*.so")))
-if not so_paths:
-    fail(f"No lib/*/*.so files extracted from {apk_path}")
+# 2. Inspect ZIP structure directly: reject duplicate entries, require lib/<abi>/libsyncthing.so
+#    for every requested ABI, verify compressed storage, and extract every lib/*/*.so safely.
+so_entries = []  # list of (rel_name, abi, basename, extracted_path)
+seen_zip_entries = set()
+duplicate_entries = set()
 
-packaged_abis = sorted({os.path.basename(os.path.dirname(p)) for p in so_paths})
+with zipfile.ZipFile(apk_path, "r") as zf:
+    for info in zf.infolist():
+        name = info.filename
+        if name in seen_zip_entries:
+            duplicate_entries.add(name)
+            continue
+        seen_zip_entries.add(name)
+
+        m_so = re.match(r"^lib/([^/]+)/([^/]+\.so)$", name)
+        if m_so:
+            abi, so_base = m_so.group(1), m_so.group(2)
+            if info.compress_type != zipfile.ZIP_DEFLATED:
+                fail(
+                    f"{name}: expected ZIP_DEFLATED ({zipfile.ZIP_DEFLATED}), "
+                    f"got compress_type={info.compress_type}"
+                )
+            dest = os.path.join(tmpdir, "extracted", abi, so_base)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as out_fh:
+                out_fh.write(zf.read(info))
+            so_entries.append((name, abi, so_base, dest))
+
+if duplicate_entries:
+    fail(f"APK contains duplicate ZIP entries: {sorted(duplicate_entries)}")
+
+if not so_entries:
+    fail(f"No lib/*/*.so entries found in {apk_path}")
+
+packaged_abis = sorted({abi for _, abi, _, _ in so_entries})
 print(f"Packaged ABIs in APK: {packaged_abis}")
 if packaged_abis != expected_abis_sorted:
     fail(f"Packaged ABIs {packaged_abis} != expected {expected_abis_sorted}")
 
+packaged_cores = sorted(name for name, _, base, _ in so_entries if base == "libsyncthing.so")
+expected_cores = sorted(f"lib/{abi}/libsyncthing.so" for abi in expected_abis_sorted)
+print(f"Packaged Syncthing cores: {packaged_cores}")
+if packaged_cores != expected_cores:
+    fail(f"Packaged Syncthing cores {packaged_cores} != expected {expected_cores}")
+
 # 3. Verify ELF headers and PT_LOAD alignment on every extracted .so (post-strip)
 has_go = shutil.which("go") is not None
-for so_path in so_paths:
-    abi = os.path.basename(os.path.dirname(so_path))
-    rel_so = os.path.relpath(so_path, tmpdir)
+for rel_so, abi, so_base, so_path in sorted(so_entries):
     print(f"--- ELF check: {rel_so} (ABI: {abi}) ---")
     proc = subprocess.run(
         [readelf_path, "-W", "-h", "-l", so_path],
@@ -183,6 +261,8 @@ for so_path in so_paths:
 
     machine_match = re.search(r"^\s*Machine:\s*(.+?)\s*$", out, re.MULTILINE)
     type_match = re.search(r"^\s*Type:\s*(.+?)\s*$", out, re.MULTILINE)
+    entry_match = re.search(r"^\s*Entry point address:\s*(0x[0-9a-fA-F]+|[0-9]+)\s*$", out, re.MULTILINE)
+    interp_match = re.search(r"\[Requesting program interpreter:\s*([^\]]+)\]", out)
 
     if not machine_match:
         fail(f"{rel_so}: missing ELF Machine header")
@@ -203,6 +283,24 @@ for so_path in so_paths:
         if not re.match(r"^DYN(\b|\s|\()", actual_type):
             fail(f"{rel_so}: e_type {actual_type!r} is not DYN (PIE)")
 
+    if so_base == "libsyncthing.so":
+        if not entry_match:
+            fail(f"{rel_so}: missing ELF Entry point address")
+        else:
+            entry_addr = int(entry_match.group(1), 0)
+            print(f"  Entry:   {hex(entry_addr)}")
+            if entry_addr == 0:
+                fail(f"{rel_so}: Entry point address is 0 (not a launchable PIE executable)")
+
+        expected_interp = EXPECTED_INTERPRETERS.get(abi)
+        if not interp_match:
+            fail(f"{rel_so}: missing PT_INTERP program interpreter (not a launchable Android PIE)")
+        else:
+            actual_interp = interp_match.group(1).strip()
+            print(f"  Interp:  {actual_interp}")
+            if expected_interp is None or actual_interp != expected_interp:
+                fail(f"{rel_so}: PT_INTERP {actual_interp!r} != expected {expected_interp!r}")
+
     load_lines = [line.strip() for line in out.splitlines() if re.match(r"^\s*LOAD\s+", line)]
     if not load_lines:
         fail(f"{rel_so}: no PT_LOAD program headers found")
@@ -218,7 +316,7 @@ for so_path in so_paths:
         if p_align < 0x4000:
             fail(f"{rel_so}: PT_LOAD p_align {hex(p_align)} ({p_align}) < 0x4000 (16384)")
 
-    if has_go:
+    if has_go and so_base == "libsyncthing.so":
         go_info = subprocess.run(
             ["go", "version", "-m", so_path],
             capture_output=True,
@@ -228,7 +326,7 @@ for so_path in so_paths:
             for line in go_info.stdout.splitlines()[:6]:
                 print(f"  go: {line}")
 
-# 4. Verify aapt2 dump badging
+# 4. Verify aapt2 dump badging (package, targetSdkVersion, default/localized/launcher labels, native-code)
 with open(badging_file, encoding="utf-8", errors="replace") as fh:
     badging = fh.read()
 
@@ -250,14 +348,26 @@ else:
     if actual_sdk != "33":
         fail(f"aapt2 badging: targetSdkVersion {actual_sdk!r} != expected '33'")
 
-label_match = re.search(r"^application-label:'([^']*)'", badging, re.MULTILINE)
-if not label_match:
+label_matches = re.findall(r"^(application-label(?:-[^:]+)?):'([^']*)'", badging, re.MULTILINE)
+if not label_matches:
     fail("aapt2 badging: missing application-label")
 else:
-    actual_label = label_match.group(1)
-    print(f"Badging label:            {actual_label}")
-    if actual_label != expected_label:
-        fail(f"aapt2 badging: application-label {actual_label!r} != expected {expected_label!r}")
+    has_default_label = any(k == "application-label" for k, _ in label_matches)
+    if not has_default_label:
+        fail("aapt2 badging: missing default application-label")
+    bad_labels = [(k, v) for k, v in label_matches if v != expected_label]
+    print(f"Badging labels checked:   {len(label_matches)} (expected {expected_label!r})")
+    if bad_labels:
+        fail(f"aapt2 badging: mismatched application-label entries: {bad_labels[:5]}")
+
+launcher_labels = re.findall(r"^launchable-activity:.*\blabel='([^']*)'", badging, re.MULTILINE)
+if not launcher_labels:
+    fail("aapt2 badging: missing launchable-activity label")
+else:
+    print(f"Badging launcher labels:  {launcher_labels}")
+    for l_label in launcher_labels:
+        if l_label != expected_label:
+            fail(f"aapt2 badging: launchable-activity label {l_label!r} != expected {expected_label!r}")
 
 native_match = re.search(r"^native-code:(.*)$", badging, re.MULTILINE)
 if not native_match:
@@ -275,9 +385,9 @@ with open(xmltree_file, encoding="utf-8", errors="replace") as fh:
 ATTR_NS = r"(?:android|http://schemas\.android\.com/apk/res/android)"
 extract_native_libs_vals = []
 authorities_found = []
+authorities_raw_unrecognized = []
 all_actions = []
 
-# Parse element tree by indentation to inspect AppConfigReceiver's intent-filter actions
 stack = []  # list of (indent, tag, metadata_dict)
 app_config_receiver_found = False
 app_config_receiver_actions = []
@@ -294,18 +404,19 @@ for line in xmltree_lines:
                 stack.pop()
             stack.append((indent, tag, {}))
     elif stripped.startswith("A: "):
-        # Check extractNativeLibs
         m_enl = re.match(rf"^A:\s+{ATTR_NS}:extractNativeLibs(?:\([^)]*\))?=(.+)$", stripped)
         if m_enl:
-            val = m_enl.group(1).strip()
-            extract_native_libs_vals.append(val)
+            extract_native_libs_vals.append(m_enl.group(1).strip())
 
-        # Check authorities
-        m_auth = re.match(rf'^A:\s+{ATTR_NS}:authorities(?:\([^)]*\))?="([^"]*)"', stripped)
-        if m_auth:
-            authorities_found.append(m_auth.group(1))
+        m_auth_any = re.match(rf"^A:\s+{ATTR_NS}:authorities(?:\([^)]*\))?=(.+)$", stripped)
+        if m_auth_any:
+            raw_auth = m_auth_any.group(1).strip()
+            m_quoted = re.match(r'^"([^"]*)"(?:\s+\(Raw:.*\))?$', raw_auth)
+            if m_quoted:
+                authorities_found.append(m_quoted.group(1))
+            else:
+                authorities_raw_unrecognized.append(raw_auth)
 
-        # Check android:name on receiver / action elements
         m_name = re.match(rf'^A:\s+{ATTR_NS}:name(?:\([^)]*\))?="([^"]*)"', stripped)
         if m_name and stack:
             name_val = m_name.group(1)
@@ -318,7 +429,6 @@ for line in xmltree_lines:
                 app_config_receiver_found = True
             elif cur_tag == "action":
                 all_actions.append(name_val)
-                # Check if enclosed in AppConfigReceiver
                 for _, anc_tag, anc_meta in reversed(stack[:-1]):
                     if anc_tag == "receiver":
                         if anc_meta.get("name") in (
@@ -329,12 +439,14 @@ for line in xmltree_lines:
                         break
 
 print(f"Manifest extractNativeLibs: {extract_native_libs_vals or ['<absent (default true)>']}")
+TRUE_BOOL_RE = re.compile(r"^(?:true|(?:\(type\s+0x12\))?0x(?:ffffffff|1))$", re.IGNORECASE)
 for val in extract_native_libs_vals:
-    lower = val.lower()
-    if lower == "false" or lower == "0x0" or lower.endswith(")0x0"):
-        fail(f"Manifest extractNativeLibs must not be false (got {val!r})")
+    if not TRUE_BOOL_RE.match(val):
+        fail(f"Manifest extractNativeLibs must be absent or true (got {val!r})")
 
 print(f"Manifest authorities:       {authorities_found or ['<none>']}")
+if authorities_raw_unrecognized:
+    fail(f"Manifest has unresolved or unrecognized android:authorities: {authorities_raw_unrecognized}")
 for auth_entry in authorities_found:
     for auth in auth_entry.split(";"):
         auth = auth.strip()
@@ -368,14 +480,16 @@ for line in unzip_lines:
     if len(parts) >= 8 and re.match(r"^lib/[^/]+/[^/]+\.so$", parts[-1]):
         name = parts[-1]
         method = parts[1]
+        if name in zip_so_methods:
+            fail(f"unzip -v reported duplicate entry: {name}")
         zip_so_methods[name] = method
 
 print(f"APK native library storage: {zip_so_methods}")
-expected_rel_sos = sorted(os.path.relpath(p, tmpdir) for p in so_paths)
+expected_rel_sos = sorted(name for name, _, _, _ in so_entries)
 if sorted(zip_so_methods.keys()) != expected_rel_sos:
     fail(
         f"unzip -v lib/*/*.so entries {sorted(zip_so_methods.keys())} "
-        f"!= extracted {expected_rel_sos}"
+        f"!= inspected {expected_rel_sos}"
     )
 for name, method in sorted(zip_so_methods.items()):
     if method.lower() == "stored" or not method.startswith("Defl"):

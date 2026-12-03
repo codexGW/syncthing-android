@@ -10,6 +10,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
 import android.text.TextUtils;
 import android.util.Log;
 
@@ -17,7 +18,6 @@ import com.google.common.base.Charsets;
 import com.google.common.io.Files;
 import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.SyncthingApp;
-import com.nutomic.syncthingandroid.service.Constants;
 import com.nutomic.syncthingandroid.util.Util;
 
 import java.io.BufferedReader;
@@ -32,8 +32,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.LineNumberReader;
+import java.io.OutputStream;
 import java.security.InvalidParameterException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -41,7 +43,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.UUID;
 
 import javax.inject.Inject;
 
@@ -56,10 +58,15 @@ public class SyncthingRunnable implements Runnable {
 
     private static final String TAG = "SyncthingRunnable";
     private static final String TAG_NATIVE = "SyncthingNativeCode";
-    private static final String TAG_NICE = "SyncthingRunnableIoNice";
     private static final int LOG_FILE_MAX_LINES = 10;
+    private static final long SIGINT_WAIT_MS = 1000;
+    private static final long SIGKILL_WAIT_MS = 3000;
+    private static final long EXIT_POLL_STEP_MS = 100;
 
-    private static final AtomicReference<Process> mSyncthing = new AtomicReference<>();
+    private final Object mProcessLock = new Object();
+    private Process mProcess;
+    private boolean mStopRequested;
+
     private final Context mContext;
     private final File mSyncthingBinary;
     private String[] mCommand;
@@ -76,6 +83,18 @@ public class SyncthingRunnable implements Runnable {
         resetdeltas,        // Reset Syncthing's delta indexes
     }
 
+    static final class VerifiedProcess {
+        final String pid;
+        final String exe;
+        final String startTime;
+
+        VerifiedProcess(String pid, String exe, String startTime) {
+            this.pid = pid;
+            this.exe = exe;
+            this.startTime = startTime;
+        }
+    }
+
     /**
      * Constructs instance.
      *
@@ -88,7 +107,7 @@ public class SyncthingRunnable implements Runnable {
         mLogFile = Constants.getLogFile(mContext);
 
         // Get preferences relevant to starting syncthing core.
-        mUseRoot = mPreferences.getBoolean(Constants.PREF_USE_ROOT, false) && Shell.SU.available();
+        mUseRoot = isRootModeEnabled(mPreferences);
         switch (command) {
             case deviceid:
                 mCommand = new String[]{ mSyncthingBinary.getPath(), "-home", mContext.getFilesDir().toString(), "--device-id" };
@@ -110,6 +129,12 @@ public class SyncthingRunnable implements Runnable {
         }
     }
 
+    private static boolean isRootModeEnabled(SharedPreferences preferences) {
+        return preferences != null
+                && preferences.getBoolean(Constants.PREF_USE_ROOT, false)
+                && Shell.SU.available();
+    }
+
     @Override
     public void run() {
         run(false);
@@ -120,6 +145,12 @@ public class SyncthingRunnable implements Runnable {
         trimLogFile();
         int ret;
         String capturedStdOut = "";
+        synchronized (mProcessLock) {
+            if (mStopRequested) {
+                Log.i(TAG, "Stop requested before Syncthing launch; aborting start");
+                return capturedStdOut;
+            }
+        }
         // Make sure Syncthing is executable
         try {
             ProcessBuilder pb = new ProcessBuilder("chmod", "500", mSyncthingBinary.getPath());
@@ -133,17 +164,36 @@ public class SyncthingRunnable implements Runnable {
         // Potential fix for #498, keep the CPU running while native binary is running
         PowerManager pm = (PowerManager) mContext.getSystemService(Context.POWER_SERVICE);
         PowerManager.WakeLock wakeLock = useWakeLock()
-                ? pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,  mContext.getString(R.string.app_name) + ":" + TAG)
+                ? pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, mContext.getString(R.string.app_name) + ":" + TAG)
                 : null;
         try {
             if (wakeLock != null)
                 wakeLock.acquire();
             increaseInotifyWatches();
 
+            synchronized (mProcessLock) {
+                if (mStopRequested) {
+                    Log.i(TAG, "Stop requested before Syncthing process launch; aborting");
+                    return capturedStdOut;
+                }
+            }
+
             HashMap<String, String> targetEnv = buildEnvironment();
             process = setupAndLaunch(targetEnv);
 
-            mSyncthing.set(process);
+            boolean stopNow;
+            synchronized (mProcessLock) {
+                mProcess = process;
+                stopNow = mStopRequested;
+            }
+            if (stopNow) {
+                Log.i(TAG, "Stop requested during Syncthing launch; terminating newly launched process");
+                terminateManagedProcess(process);
+                if (mUseRoot) {
+                    killOrphanSyncthing(mContext, true);
+                }
+                return capturedStdOut;
+            }
 
             Thread lInfo = null;
             Thread lWarn = null;
@@ -167,15 +217,20 @@ public class SyncthingRunnable implements Runnable {
                 lWarn = log(process.getErrorStream(), Log.WARN, true);
             }
 
-            niceSyncthing();
-
             ret = process.waitFor();
             Log.i(TAG, "Syncthing exited with code " + ret);
-            mSyncthing.set(null);
             if (lInfo != null)
                 lInfo.join();
             if (lWarn != null)
                 lWarn.join();
+
+            boolean wasStopped;
+            synchronized (mProcessLock) {
+                wasStopped = mStopRequested;
+            }
+            if (wasStopped) {
+                return capturedStdOut;
+            }
 
             switch (ret) {
                 case 0:
@@ -198,10 +253,15 @@ public class SyncthingRunnable implements Runnable {
         } catch (IOException | InterruptedException e) {
             Log.e(TAG, "Failed to execute syncthing binary or read output", e);
         } finally {
+            synchronized (mProcessLock) {
+                if (mProcess == process) {
+                    mProcess = null;
+                }
+            }
             if (wakeLock != null)
                 wakeLock.release();
             if (process != null)
-                process.destroy();
+                destroyManagedProcess(process, false);
         }
         return capturedStdOut;
     }
@@ -239,8 +299,8 @@ public class SyncthingRunnable implements Runnable {
         return "'" + value.replace("'", "'\"'\"'") + "'";
     }
 
-    private static boolean isNumericPid(String value) {
-        if (TextUtils.isEmpty(value)) {
+    static boolean isNumericPid(String value) {
+        if (value == null || value.isEmpty()) {
             return false;
         }
         for (int i = 0; i < value.length(); i++) {
@@ -253,55 +313,128 @@ public class SyncthingRunnable implements Runnable {
     }
 
     private static boolean matchesPath(String candidate, String raw, String canon) {
-        if (TextUtils.isEmpty(candidate)) {
+        if (candidate == null || candidate.isEmpty()) {
             return false;
         }
         return candidate.equals(raw) || candidate.equals(canon);
     }
 
-    private static boolean matchesHomeArg(String arg, String targetHome, String targetHomeCanon) {
-        if (matchesPath(arg, targetHome, targetHomeCanon)) {
-            return true;
+    /**
+     * Extracts the effective Syncthing home directory passed to a home/generate option
+     * (-home, --home, -generate, or their =VALUE forms), stopping before "--".
+     */
+    static String extractHomeOptionValue(List<String> cmdlineArgs) {
+        if (cmdlineArgs == null || cmdlineArgs.size() < 2) {
+            return null;
         }
-        final String[] prefixes = new String[]{"-home=", "--home=", "-generate="};
-        for (String prefix : prefixes) {
-            if (arg.startsWith(prefix)
-                    && matchesPath(arg.substring(prefix.length()), targetHome, targetHomeCanon)) {
-                return true;
+        String homeValue = null;
+        for (int i = 1; i < cmdlineArgs.size(); i++) {
+            String arg = cmdlineArgs.get(i);
+            if (arg == null) {
+                continue;
+            }
+            if ("--".equals(arg)) {
+                break;
+            }
+            if ("-home".equals(arg) || "--home".equals(arg) || "-generate".equals(arg)) {
+                if (i + 1 < cmdlineArgs.size()) {
+                    homeValue = cmdlineArgs.get(++i);
+                } else {
+                    return null;
+                }
+            } else if (arg.startsWith("-home=")) {
+                homeValue = arg.substring("-home=".length());
+            } else if (arg.startsWith("--home=")) {
+                homeValue = arg.substring("--home=".length());
+            } else if (arg.startsWith("-generate=")) {
+                homeValue = arg.substring("-generate=".length());
             }
         }
-        return false;
+        return homeValue;
     }
 
     /**
-     * Verifies that a candidate process belongs strictly to this package and Android user's
-     * data directory, using exact path matching rather than basename or substring matching.
+     * Verifies that a candidate process belongs strictly to BOTH this package's binary
+     * executable AND this Android user profile's Syncthing home option.
+     * Skips candidates whenever either identity check is unavailable.
      */
-    private static boolean matchesThisPackage(
+    static boolean matchesThisPackage(
             String exe,
             List<String> cmdlineArgs,
             String targetBin,
             String targetBinCanon,
             String targetHome,
             String targetHomeCanon) {
-        boolean binMatches = matchesPath(exe, targetBin, targetBinCanon);
-        if (cmdlineArgs != null && !cmdlineArgs.isEmpty()) {
-            String argv0 = cmdlineArgs.get(0);
-            if (matchesPath(argv0, targetBin, targetBinCanon)) {
-                binMatches = true;
-            }
-            boolean argv0IsSyncthingBinary = argv0.equals(Constants.FILENAME_SYNCTHING_BINARY)
-                    || argv0.endsWith("/" + Constants.FILENAME_SYNCTHING_BINARY);
-            boolean homeMatches = false;
-            for (String arg : cmdlineArgs) {
-                if (matchesHomeArg(arg, targetHome, targetHomeCanon)) {
-                    homeMatches = true;
-                    break;
-                }
-            }
-            return homeMatches && (binMatches || argv0IsSyncthingBinary);
+        if (!matchesPath(exe, targetBin, targetBinCanon)) {
+            return false;
         }
-        return binMatches;
+        if (cmdlineArgs == null || cmdlineArgs.isEmpty()) {
+            return false;
+        }
+        String homeOption = extractHomeOptionValue(cmdlineArgs);
+        return matchesPath(homeOption, targetHome, targetHomeCanon);
+    }
+
+    /**
+     * Splits raw NUL-delimited /proc/<pid>/cmdline bytes into argument tokens without
+     * losing NUL boundaries or breaking on embedded newlines/spaces.
+     */
+    static List<String> parseNullDelimitedArgs(byte[] data, int offset, int length) {
+        if (data == null || length <= 0 || offset < 0 || offset + length > data.length) {
+            return Collections.emptyList();
+        }
+        List<String> args = new ArrayList<>();
+        int end = offset + length;
+        int start = offset;
+        for (int i = offset; i < end; i++) {
+            if (data[i] == 0) {
+                if (i > start) {
+                    args.add(new String(data, start, i - start, Charsets.UTF_8));
+                }
+                start = i + 1;
+            }
+        }
+        if (start < end) {
+            args.add(new String(data, start, end - start, Charsets.UTF_8));
+        }
+        return args;
+    }
+
+    /**
+     * Extracts field 22 (starttime, clock ticks since boot) from /proc/<pid>/stat,
+     * anchoring after the last ')' so spaces or parentheses in comm cannot shift fields.
+     */
+    static String extractProcStartTime(String statContent) {
+        if (statContent == null || statContent.isEmpty()) {
+            return null;
+        }
+        int lastParen = statContent.lastIndexOf(')');
+        if (lastParen < 0 || lastParen + 1 >= statContent.length()) {
+            return null;
+        }
+        String rest = statContent.substring(lastParen + 1).trim();
+        if (rest.isEmpty()) {
+            return null;
+        }
+        String[] fields = rest.split("\\s+");
+        if (fields.length <= 19 || !isNumericPid(fields[19])) {
+            return null;
+        }
+        return fields[19];
+    }
+
+    private static byte[] readFileBytes(File file) {
+        try (FileInputStream fis = new FileInputStream(file);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int read;
+            while ((read = fis.read(buf)) != -1) {
+                baos.write(buf, 0, read);
+            }
+            return baos.toByteArray();
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static String readProcExe(String pid) {
@@ -313,35 +446,19 @@ public class SyncthingRunnable implements Runnable {
     }
 
     private static List<String> readProcCmdline(String pid) {
-        File cmdlineFile = new File("/proc/" + pid + "/cmdline");
-        try (FileInputStream fis = new FileInputStream(cmdlineFile);
-             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[4096];
-            int read;
-            while ((read = fis.read(buf)) != -1) {
-                baos.write(buf, 0, read);
-            }
-            byte[] data = baos.toByteArray();
-            if (data.length == 0) {
-                return Collections.emptyList();
-            }
-            List<String> args = new ArrayList<>();
-            int start = 0;
-            for (int i = 0; i < data.length; i++) {
-                if (data[i] == 0) {
-                    if (i > start) {
-                        args.add(new String(data, start, i - start, Charsets.UTF_8));
-                    }
-                    start = i + 1;
-                }
-            }
-            if (start < data.length) {
-                args.add(new String(data, start, data.length - start, Charsets.UTF_8));
-            }
-            return args;
-        } catch (IOException e) {
+        byte[] data = readFileBytes(new File("/proc/" + pid + "/cmdline"));
+        if (data == null || data.length == 0) {
             return Collections.emptyList();
         }
+        return parseNullDelimitedArgs(data, 0, data.length);
+    }
+
+    private static String readProcStartTime(String pid) {
+        byte[] data = readFileBytes(new File("/proc/" + pid + "/stat"));
+        if (data == null || data.length == 0) {
+            return null;
+        }
+        return extractProcStartTime(new String(data, Charsets.UTF_8));
     }
 
     private static Set<String> collectPsCandidatePIDs() {
@@ -390,139 +507,12 @@ public class SyncthingRunnable implements Runnable {
         return candidates;
     }
 
-    private List<String> getSyncthingPIDsAsRoot(
+    private static List<VerifiedProcess> findOwnedProcessesNonRoot(
             String targetBin,
             String targetBinCanon,
             String targetHome,
             String targetHomeCanon) {
-        List<String> syncthingPIDs = new ArrayList<>();
-        String selfPid = String.valueOf(android.os.Process.myPid());
-        Process su = null;
-        DataOutputStream suOut = null;
-        BufferedReader br = null;
-        try {
-            su = Runtime.getRuntime().exec("su");
-            suOut = new DataOutputStream(su.getOutputStream());
-            String script = ""
-                    + "inspect_pid() {\n"
-                    + "  p=\"$1\"\n"
-                    + "  case \"$p\" in ''|*[!0-9]*) return ;; esac\n"
-                    + "  [ \"$p\" = \"$$\" ] && return\n"
-                    + "  [ -d \"/proc/$p\" ] || return\n"
-                    + "  printf 'PID:%s\\n' \"$p\"\n"
-                    + "  exe=$(readlink \"/proc/$p/exe\" 2>/dev/null || true)\n"
-                    + "  printf 'EXE:%s\\n' \"$exe\"\n"
-                    + "  if [ -r \"/proc/$p/cmdline\" ]; then\n"
-                    + "    tr '\\0' '\\n' < \"/proc/$p/cmdline\" 2>/dev/null | while IFS= read -r arg || [ -n \"$arg\" ]; do\n"
-                    + "      printf 'ARG:%s\\n' \"$arg\"\n"
-                    + "    done\n"
-                    + "  fi\n"
-                    + "  printf 'END:%s\\n' \"$p\"\n"
-                    + "}\n"
-                    + "candidates=$(\n"
-                    + "  (\n"
-                    + "    if ps -Af >/dev/null 2>&1; then ps -Af 2>/dev/null; "
-                    + "elif ps -A >/dev/null 2>&1; then ps -A 2>/dev/null; "
-                    + "else ps 2>/dev/null; fi\n"
-                    + "  ) | (\n"
-                    + "    set -f\n"
-                    + "    while IFS= read -r line; do\n"
-                    + "      case \"$line\" in\n"
-                    + "        *libsyncthing*)\n"
-                    + "          set -- $line\n"
-                    + "          case \"$2\" in ''|*[!0-9]*) ;; *) printf '%s\\n' \"$2\" ;; esac\n"
-                    + "          ;;\n"
-                    + "      esac\n"
-                    + "    done\n"
-                    + "  )\n"
-                    + "  for d in /proc/[0-9]*; do\n"
-                    + "    [ -d \"$d\" ] || continue\n"
-                    + "    p=${d#/proc/}\n"
-                    + "    case \"$p\" in ''|*[!0-9]*) continue ;; esac\n"
-                    + "    if [ -r \"$d/comm\" ]; then\n"
-                    + "      IFS= read -r comm < \"$d/comm\" 2>/dev/null || comm=\"\"\n"
-                    + "      case \"$comm\" in *libsyncthing*) printf '%s\\n' \"$p\" ;; esac\n"
-                    + "    fi\n"
-                    + "  done\n"
-                    + ")\n"
-                    + "seen=\" \"\n"
-                    + "for p in $candidates; do\n"
-                    + "  case \"$seen\" in *\" $p \"*) continue ;; esac\n"
-                    + "  seen=\"$seen$p \"\n"
-                    + "  inspect_pid \"$p\"\n"
-                    + "done\n"
-                    + "exit\n";
-            suOut.writeBytes(script);
-            suOut.flush();
-            suOut.close();
-            suOut = null;
-
-            br = new BufferedReader(new InputStreamReader(su.getInputStream(), Charsets.UTF_8));
-            String currentPid = null;
-            String currentExe = null;
-            List<String> currentArgs = new ArrayList<>();
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (line.startsWith("PID:")) {
-                    currentPid = line.substring(4);
-                    currentExe = null;
-                    currentArgs = new ArrayList<>();
-                } else if (line.startsWith("EXE:") && currentPid != null) {
-                    currentExe = line.substring(4);
-                } else if (line.startsWith("ARG:") && currentPid != null) {
-                    currentArgs.add(line.substring(4));
-                } else if (line.startsWith("END:") && currentPid != null) {
-                    if (isNumericPid(currentPid)
-                            && !currentPid.equals(selfPid)
-                            && matchesThisPackage(
-                                    currentExe, currentArgs,
-                                    targetBin, targetBinCanon,
-                                    targetHome, targetHomeCanon)) {
-                        Log.v(TAG, "getSyncthingPIDs: Found owned process PID [" + currentPid + "]");
-                        syncthingPIDs.add(currentPid);
-                    }
-                    currentPid = null;
-                    currentExe = null;
-                    currentArgs = new ArrayList<>();
-                }
-            }
-            su.waitFor();
-        } catch (IOException | InterruptedException e) {
-            Log.w(TAG, "Failed to list Syncthing processes via root", e);
-        } finally {
-            try {
-                if (br != null) {
-                    br.close();
-                }
-                if (suOut != null) {
-                    suOut.close();
-                }
-            } catch (IOException e) {
-                Log.w(TAG, "Failed to close su stream", e);
-            }
-            if (su != null) {
-                su.destroy();
-            }
-        }
-        return syncthingPIDs;
-    }
-
-    /**
-     * Look for running libsyncthing.so processes owned by this package and return an array
-     * containing the verified PIDs of found instances.
-     */
-    private List<String> getSyncthingPIDs() {
-        String targetBin = mSyncthingBinary.getPath();
-        String targetBinCanon = canonicalPath(mSyncthingBinary);
-        File filesDir = mContext.getFilesDir();
-        String targetHome = filesDir.getAbsolutePath();
-        String targetHomeCanon = canonicalPath(filesDir);
-
-        if (mUseRoot) {
-            return getSyncthingPIDsAsRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon);
-        }
-
-        List<String> syncthingPIDs = new ArrayList<>();
+        List<VerifiedProcess> matches = new ArrayList<>();
         String selfPid = String.valueOf(android.os.Process.myPid());
         Set<String> candidates = new LinkedHashSet<>(collectPsCandidatePIDs());
 
@@ -541,12 +531,404 @@ public class SyncthingRunnable implements Runnable {
             }
             String exe = readProcExe(pid);
             List<String> cmdlineArgs = readProcCmdline(pid);
-            if (matchesThisPackage(exe, cmdlineArgs, targetBin, targetBinCanon, targetHome, targetHomeCanon)) {
-                Log.v(TAG, "getSyncthingPIDs: Found owned process PID [" + pid + "]");
-                syncthingPIDs.add(pid);
+            String startTime = readProcStartTime(pid);
+            if (startTime != null
+                    && matchesThisPackage(exe, cmdlineArgs, targetBin, targetBinCanon, targetHome, targetHomeCanon)) {
+                Log.v(TAG, "findOwnedProcessesNonRoot: Found owned process PID [" + pid + "]");
+                matches.add(new VerifiedProcess(pid, exe, startTime));
             }
         }
-        return syncthingPIDs;
+        return matches;
+    }
+
+    private static boolean verifyAndSignalNonRoot(
+            VerifiedProcess proc,
+            int signal,
+            String targetBin,
+            String targetBinCanon,
+            String targetHome,
+            String targetHomeCanon) {
+        String currentExe = readProcExe(proc.pid);
+        String currentStartTime = readProcStartTime(proc.pid);
+        List<String> currentArgs = readProcCmdline(proc.pid);
+        if (!proc.exe.equals(currentExe)
+                || !proc.startTime.equals(currentStartTime)
+                || !matchesThisPackage(currentExe, currentArgs, targetBin, targetBinCanon, targetHome, targetHomeCanon)) {
+            Log.d(TAG, "Skipping signal for PID " + proc.pid + "; process exited or identity changed");
+            return false;
+        }
+        try {
+            Os.kill(Integer.parseInt(proc.pid), signal);
+            Log.d(TAG, "Sent signal " + signal + " to verified Syncthing PID " + proc.pid);
+            return true;
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.ESRCH) {
+                Log.w(TAG, "Failed to signal Syncthing PID " + proc.pid + " (errno=" + e.errno + ")");
+            }
+            return false;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static boolean isVerifiedProcessAliveNonRoot(VerifiedProcess proc) {
+        String currentExe = readProcExe(proc.pid);
+        String currentStartTime = readProcStartTime(proc.pid);
+        return proc.exe.equals(currentExe) && proc.startTime.equals(currentStartTime);
+    }
+
+    private static void killOrphanProcessesNonRoot(
+            String targetBin,
+            String targetBinCanon,
+            String targetHome,
+            String targetHomeCanon) {
+        List<VerifiedProcess> targets = findOwnedProcessesNonRoot(
+                targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        if (targets.isEmpty()) {
+            Log.d(TAG, "killOrphanProcessesNonRoot: Found no running instances of " + Constants.FILENAME_SYNCTHING_BINARY);
+            return;
+        }
+
+        for (VerifiedProcess proc : targets) {
+            verifyAndSignalNonRoot(proc, OsConstants.SIGINT, targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        }
+
+        long deadline = SystemClock.uptimeMillis() + SIGINT_WAIT_MS;
+        while (SystemClock.uptimeMillis() < deadline) {
+            boolean anyAlive = false;
+            for (VerifiedProcess proc : targets) {
+                if (isVerifiedProcessAliveNonRoot(proc)) {
+                    anyAlive = true;
+                    break;
+                }
+            }
+            if (!anyAlive) {
+                break;
+            }
+            SystemClock.sleep(EXIT_POLL_STEP_MS);
+        }
+
+        List<VerifiedProcess> remaining = findOwnedProcessesNonRoot(
+                targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        if (remaining.isEmpty()) {
+            return;
+        }
+
+        for (VerifiedProcess proc : remaining) {
+            verifyAndSignalNonRoot(proc, OsConstants.SIGKILL, targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        }
+
+        long killDeadline = SystemClock.uptimeMillis() + SIGKILL_WAIT_MS;
+        while (SystemClock.uptimeMillis() < killDeadline) {
+            if (findOwnedProcessesNonRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon).isEmpty()) {
+                return;
+            }
+            SystemClock.sleep(EXIT_POLL_STEP_MS);
+        }
+
+        List<VerifiedProcess> survivors = findOwnedProcessesNonRoot(
+                targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        if (!survivors.isEmpty()) {
+            Log.w(TAG, "killOrphanProcessesNonRoot: " + survivors.size() + " owned process(es) still running after SIGKILL");
+        }
+    }
+
+    private static int indexOfBytes(byte[] haystack, byte[] needle, int fromIndex) {
+        if (needle.length == 0 || haystack.length < needle.length || fromIndex > haystack.length - needle.length) {
+            return -1;
+        }
+        outer:
+        for (int i = Math.max(0, fromIndex); i <= haystack.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) {
+                    continue outer;
+                }
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    private static byte[] readUntilMarker(InputStream in, byte[] endMarker) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[4096];
+        int matchOffset = 0;
+        while (true) {
+            int read = in.read(chunk);
+            if (read == -1) {
+                return buffer.toByteArray();
+            }
+            buffer.write(chunk, 0, read);
+            byte[] current = buffer.toByteArray();
+            int idx = indexOfBytes(current, endMarker, matchOffset);
+            if (idx >= 0) {
+                return Arrays.copyOf(current, idx);
+            }
+            matchOffset = Math.max(0, current.length - endMarker.length);
+        }
+    }
+
+    /**
+     * Parses raw NUL-preserving inspection output emitted by the root shell session.
+     * Each record is delimited using a per-invocation random nonce so raw cmdline bytes
+     * (including NUL separators and arbitrary whitespace/newlines) are preserved verbatim.
+     */
+    static List<VerifiedProcess> parseRootScanOutput(
+            byte[] rawOutput,
+            String nonce,
+            String selfPid,
+            String targetBin,
+            String targetBinCanon,
+            String targetHome,
+            String targetHomeCanon) {
+        List<VerifiedProcess> matches = new ArrayList<>();
+        if (rawOutput == null || rawOutput.length == 0) {
+            return matches;
+        }
+        byte[] recStart = ("__REC_" + nonce + "_START__\n").getBytes(Charsets.UTF_8);
+        byte[] exeTag = ("__REC_" + nonce + "_EXE__").getBytes(Charsets.UTF_8);
+        byte[] statTag = ("__REC_" + nonce + "_STAT__").getBytes(Charsets.UTF_8);
+        byte[] cmdBegin = ("__REC_" + nonce + "_CMD_BEGIN__\n").getBytes(Charsets.UTF_8);
+        byte[] cmdEnd = ("\n__REC_" + nonce + "_CMD_END__\n").getBytes(Charsets.UTF_8);
+
+        int pos = 0;
+        while (true) {
+            int startIdx = indexOfBytes(rawOutput, recStart, pos);
+            if (startIdx < 0) {
+                break;
+            }
+            int pidStart = startIdx + recStart.length;
+            int exeIdx = indexOfBytes(rawOutput, exeTag, pidStart);
+            if (exeIdx < 0) {
+                break;
+            }
+            String pid = new String(rawOutput, pidStart, exeIdx - pidStart, Charsets.UTF_8).trim();
+
+            int exeValStart = exeIdx + exeTag.length;
+            int statIdx = indexOfBytes(rawOutput, statTag, exeValStart);
+            if (statIdx < 0) {
+                break;
+            }
+            String exe = new String(rawOutput, exeValStart, statIdx - exeValStart, Charsets.UTF_8).trim();
+
+            int statValStart = statIdx + statTag.length;
+            int cmdBeginIdx = indexOfBytes(rawOutput, cmdBegin, statValStart);
+            if (cmdBeginIdx < 0) {
+                break;
+            }
+            String statLine = new String(rawOutput, statValStart, cmdBeginIdx - statValStart, Charsets.UTF_8).trim();
+
+            int cmdValStart = cmdBeginIdx + cmdBegin.length;
+            int cmdEndIdx = indexOfBytes(rawOutput, cmdEnd, cmdValStart);
+            if (cmdEndIdx < 0) {
+                break;
+            }
+            List<String> cmdlineArgs = parseNullDelimitedArgs(rawOutput, cmdValStart, cmdEndIdx - cmdValStart);
+            String startTime = extractProcStartTime(statLine);
+
+            if (isNumericPid(pid)
+                    && !pid.equals(selfPid)
+                    && startTime != null
+                    && matchesThisPackage(exe, cmdlineArgs, targetBin, targetBinCanon, targetHome, targetHomeCanon)) {
+                matches.add(new VerifiedProcess(pid, exe, startTime));
+            }
+            pos = cmdEndIdx + cmdEnd.length;
+        }
+        return matches;
+    }
+
+    private static List<VerifiedProcess> scanOwnedProcessesInSu(
+            OutputStream suOut,
+            InputStream suIn,
+            String nonce,
+            String selfPid,
+            String targetBin,
+            String targetBinCanon,
+            String targetHome,
+            String targetHomeCanon) throws IOException {
+        // Uses only stock Android API 21+ shell builtins/utilities (no tr, awk, or grep).
+        String scanDone = "__SCAN_DONE_" + nonce + "__\n";
+        String script = ""
+                + "inspect_pid() {\n"
+                + "  p=\"$1\"\n"
+                + "  case \"$p\" in ''|*[!0-9]*) return ;; esac\n"
+                + "  [ \"$p\" = \"$$\" ] && return\n"
+                + "  [ -d \"/proc/$p\" ] || return\n"
+                + "  exe=$(readlink \"/proc/$p/exe\" 2>/dev/null || true)\n"
+                + "  [ -n \"$exe\" ] || return\n"
+                + "  stat=$(cat \"/proc/$p/stat\" 2>/dev/null || true)\n"
+                + "  [ -n \"$stat\" ] || return\n"
+                + "  printf '__REC_" + nonce + "_START__\\n%s\\n__REC_" + nonce + "_EXE__%s\\n__REC_" + nonce + "_STAT__%s\\n__REC_" + nonce + "_CMD_BEGIN__\\n' \"$p\" \"$exe\" \"$stat\"\n"
+                + "  cat \"/proc/$p/cmdline\" 2>/dev/null || true\n"
+                + "  printf '\\n__REC_" + nonce + "_CMD_END__\\n'\n"
+                + "}\n"
+                + "seen=\" \"\n"
+                + "for d in /proc/[0-9]*; do\n"
+                + "  [ -d \"$d\" ] || continue\n"
+                + "  p=${d#/proc/}\n"
+                + "  case \"$p\" in ''|*[!0-9]*) continue ;; esac\n"
+                + "  exe=$(readlink \"$d/exe\" 2>/dev/null || true)\n"
+                + "  case \"$exe\" in\n"
+                + "    *" + Constants.FILENAME_SYNCTHING_BINARY + "*)\n"
+                + "      case \"$seen\" in *\" $p \"*) continue ;; esac\n"
+                + "      seen=\"$seen$p \"\n"
+                + "      inspect_pid \"$p\"\n"
+                + "      ;;\n"
+                + "  esac\n"
+                + "done\n"
+                + "printf '__SCAN_DONE_" + nonce + "__\\n'\n";
+        suOut.write(script.getBytes(Charsets.UTF_8));
+        suOut.flush();
+        byte[] raw = readUntilMarker(suIn, scanDone.getBytes(Charsets.UTF_8));
+        return parseRootScanOutput(
+                raw, nonce, selfPid, targetBin, targetBinCanon, targetHome, targetHomeCanon);
+    }
+
+    private static void signalVerifiedProcessesInSu(
+            OutputStream suOut,
+            InputStream suIn,
+            String nonce,
+            List<VerifiedProcess> targets,
+            String signalFlag) throws IOException {
+        // Re-verify BOTH /proc/$p/exe AND /proc/$p/stat starttime (field 22) inside the same
+        // root shell immediately before sending the signal, using stock API 21+ utilities only.
+        String sigDone = "__SIG_DONE_" + nonce + "__\n";
+        StringBuilder script = new StringBuilder();
+        script.append("verify_and_signal() {\n")
+                .append("  p=\"$1\"; expected_exe=\"$2\"; expected_st=\"$3\"\n")
+                .append("  cur_exe=$(readlink \"/proc/$p/exe\" 2>/dev/null || true)\n")
+                .append("  [ \"$cur_exe\" = \"$expected_exe\" ] || return\n")
+                .append("  cur_stat=$(cat \"/proc/$p/stat\" 2>/dev/null || true)\n")
+                .append("  case \"$cur_stat\" in *') '*) ;; *) return ;; esac\n")
+                .append("  cur_rest=${cur_stat##*') '}\n")
+                .append("  set -f\n")
+                .append("  set -- $cur_rest\n")
+                .append("  set +f\n")
+                .append("  shift 19 2>/dev/null || return\n")
+                .append("  [ \"${1:-}\" = \"$expected_st\" ] || return\n")
+                .append("  kill ").append(signalFlag).append(" \"$p\" 2>/dev/null || true\n")
+                .append("}\n");
+        for (VerifiedProcess proc : targets) {
+            if (!isNumericPid(proc.pid) || !isNumericPid(proc.startTime)) {
+                continue;
+            }
+            script.append("verify_and_signal ")
+                    .append(shellQuote(proc.pid)).append(' ')
+                    .append(shellQuote(proc.exe)).append(' ')
+                    .append(shellQuote(proc.startTime)).append('\n');
+        }
+        script.append("printf '__SIG_DONE_").append(nonce).append("__\\n'\n");
+        suOut.write(script.toString().getBytes(Charsets.UTF_8));
+        suOut.flush();
+        readUntilMarker(suIn, sigDone.getBytes(Charsets.UTF_8));
+    }
+
+    /**
+     * Runs orphan discovery, NUL-safe identity verification, in-session re-verified signalling,
+     * and post-kill exit confirmation inside a single persistent root shell session.
+     */
+    private static void killOrphanProcessesAsRoot(
+            String targetBin,
+            String targetBinCanon,
+            String targetHome,
+            String targetHomeCanon) {
+        String selfPid = String.valueOf(android.os.Process.myPid());
+        Process su = null;
+        OutputStream suOut = null;
+        InputStream suIn = null;
+        try {
+            su = new ProcessBuilder("su").start();
+            suOut = su.getOutputStream();
+            suIn = su.getInputStream();
+
+            String scan1Nonce = UUID.randomUUID().toString().replace("-", "");
+            List<VerifiedProcess> targets = scanOwnedProcessesInSu(
+                    suOut, suIn, scan1Nonce, selfPid,
+                    targetBin, targetBinCanon, targetHome, targetHomeCanon);
+            if (targets.isEmpty()) {
+                Log.d(TAG, "killOrphanProcessesAsRoot: Found no running instances of " + Constants.FILENAME_SYNCTHING_BINARY);
+                return;
+            }
+
+            String sigIntNonce = UUID.randomUUID().toString().replace("-", "");
+            signalVerifiedProcessesInSu(suOut, suIn, sigIntNonce, targets, "-INT");
+
+            long intDeadline = SystemClock.uptimeMillis() + SIGINT_WAIT_MS;
+            List<VerifiedProcess> remaining = targets;
+            while (SystemClock.uptimeMillis() < intDeadline) {
+                SystemClock.sleep(EXIT_POLL_STEP_MS);
+                String pollNonce = UUID.randomUUID().toString().replace("-", "");
+                remaining = scanOwnedProcessesInSu(
+                        suOut, suIn, pollNonce, selfPid,
+                        targetBin, targetBinCanon, targetHome, targetHomeCanon);
+                if (remaining.isEmpty()) {
+                    return;
+                }
+            }
+
+            if (!remaining.isEmpty()) {
+                String sigKillNonce = UUID.randomUUID().toString().replace("-", "");
+                signalVerifiedProcessesInSu(suOut, suIn, sigKillNonce, remaining, "-KILL");
+
+                long killDeadline = SystemClock.uptimeMillis() + SIGKILL_WAIT_MS;
+                while (SystemClock.uptimeMillis() < killDeadline) {
+                    SystemClock.sleep(EXIT_POLL_STEP_MS);
+                    String pollNonce = UUID.randomUUID().toString().replace("-", "");
+                    remaining = scanOwnedProcessesInSu(
+                            suOut, suIn, pollNonce, selfPid,
+                            targetBin, targetBinCanon, targetHome, targetHomeCanon);
+                    if (remaining.isEmpty()) {
+                        return;
+                    }
+                }
+                Log.w(TAG, "killOrphanProcessesAsRoot: " + remaining.size() + " owned process(es) still running after SIGKILL");
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "Failed to verify/signal Syncthing processes via root", e);
+        } finally {
+            if (suOut != null) {
+                try {
+                    suOut.write("exit\n".getBytes(Charsets.UTF_8));
+                    suOut.flush();
+                    suOut.close();
+                } catch (IOException e) {
+                    Log.w(TAG, "Failed to close su output stream", e);
+                }
+            }
+            if (suIn != null) {
+                try {
+                    suIn.close();
+                } catch (IOException e) {
+                    Log.w(TAG, "Failed to close su input stream", e);
+                }
+            }
+            if (su != null) {
+                su.destroy();
+            }
+        }
+    }
+
+    /**
+     * Finds and terminates any verified orphan Syncthing daemon owned by this package and
+     * Android user profile. Safe to call even when no {@link SyncthingRunnable} instance exists.
+     */
+    public static void killOrphanSyncthing(Context context, SharedPreferences preferences) {
+        killOrphanSyncthing(context, isRootModeEnabled(preferences));
+    }
+
+    private static void killOrphanSyncthing(Context context, boolean useRoot) {
+        File syncthingBinary = Constants.getSyncthingBinary(context);
+        File filesDir = context.getFilesDir();
+        String targetBin = syncthingBinary.getPath();
+        String targetBinCanon = canonicalPath(syncthingBinary);
+        String targetHome = filesDir.getAbsolutePath();
+        String targetHomeCanon = canonicalPath(filesDir);
+
+        if (useRoot) {
+            killOrphanProcessesAsRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        } else {
+            killOrphanProcessesNonRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        }
     }
 
     /**
@@ -561,33 +943,6 @@ public class SyncthingRunnable implements Runnable {
         }
         int exitCode = Util.runShellCommand("sysctl -n -w fs.inotify.max_user_watches=131072\n", true);
         Log.i(TAG, "increaseInotifyWatches: sysctl returned " + Integer.toString(exitCode));
-    }
-
-    /**
-     * Look for a running libsyncthing.so process and nice its IO.
-     */
-    private void niceSyncthing() {
-        if (!mUseRoot || !Shell.SU.available()) {
-            Log.i(TAG_NICE, "Root is not available. Cannot nice syncthing.");
-            return;
-        }
-
-        List<String> syncthingPIDs = getSyncthingPIDs();
-        if (syncthingPIDs.isEmpty()) {
-            Log.i(TAG_NICE, "Found no running instances of " + Constants.FILENAME_SYNCTHING_BINARY);
-            return;
-        }
-
-        // Ionice all running syncthing processes owned by this package.
-        for (String syncthingPID : syncthingPIDs) {
-            if (!isNumericPid(syncthingPID)) {
-                continue;
-            }
-            // Set best-effort, low priority using ionice.
-            int exitCode = Util.runShellCommand("/system/bin/ionice " + syncthingPID + " be 7\n", true);
-            Log.i(TAG_NICE, "ionice returned " + Integer.toString(exitCode) +
-                " on " + Constants.FILENAME_SYNCTHING_BINARY);
-        }
     }
 
     public interface OnSyncthingKilled {
@@ -617,67 +972,58 @@ public class SyncthingRunnable implements Runnable {
         }
     }
 
+    private static boolean waitForProcessExit(Process process, long timeoutMs) {
+        long deadline = SystemClock.uptimeMillis() + timeoutMs;
+        while (isProcessAlive(process) && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(EXIT_POLL_STEP_MS);
+        }
+        return !isProcessAlive(process);
+    }
+
+    private static void terminateManagedProcess(Process process) {
+        if (!isProcessAlive(process)) {
+            return;
+        }
+        Log.d(TAG, "terminateManagedProcess: Stopping managed Syncthing process");
+        destroyManagedProcess(process, false);
+        if (waitForProcessExit(process, SIGINT_WAIT_MS)) {
+            return;
+        }
+        Log.w(TAG, "terminateManagedProcess: Managed Syncthing process still alive; force-destroying");
+        destroyManagedProcess(process, true);
+        waitForProcessExit(process, SIGKILL_WAIT_MS);
+    }
+
     /**
-     * Look for running libsyncthing.so processes owned by this package and kill them.
-     * Try a SIGINT first, then try again with SIGKILL.
+     * Stops this instance's managed Syncthing process (or records a pending stop if launch
+     * is still in progress) and confirms any verified orphan owned by this package/profile
+     * has exited before returning.
      */
     public void killSyncthing() {
-        Process managed = mSyncthing.get();
-        for (int i = 0; i < 2; i++) {
-            List<String> syncthingPIDs = getSyncthingPIDs();
-            if (syncthingPIDs.isEmpty()) {
-                if (isProcessAlive(managed)) {
-                    if (i > 0) {
-                        SystemClock.sleep(3000);
-                        if (isProcessAlive(managed)) {
-                            Log.d(TAG, "killSyncthing: Force-destroying managed Syncthing process");
-                            destroyManagedProcess(managed, true);
-                        }
-                    } else {
-                        Log.d(TAG, "killSyncthing: Destroying managed Syncthing process");
-                        destroyManagedProcess(managed, false);
-                        SystemClock.sleep(1000);
-                        continue;
-                    }
-                } else {
-                    Log.d(TAG, "killSyncthing: Found no more running instances of " + Constants.FILENAME_SYNCTHING_BINARY);
-                }
-                break;
-            }
-
-            if (i > 0) {
-                // Force termination of remaining processes by sending SIGKILL.
-                SystemClock.sleep(3000);
-                syncthingPIDs = getSyncthingPIDs();
-                if (syncthingPIDs.isEmpty()) {
-                    break;
-                }
-            }
-
-            for (String syncthingPID : syncthingPIDs) {
-                if (!isNumericPid(syncthingPID)) {
-                    continue;
-                }
-                int exitCode;
-                if (i > 0) {
-                    exitCode = Util.runShellCommand("kill -SIGKILL " + syncthingPID + "\n", mUseRoot);
-                } else {
-                    exitCode = Util.runShellCommand("kill -SIGINT " + syncthingPID + "\n", mUseRoot);
-                }
-                if (exitCode == 0) {
-                    Log.d(TAG, "Killed Syncthing process " + syncthingPID);
-                } else {
-                    Log.w(TAG, "Failed to kill Syncthing process " + syncthingPID +
-                        " exit code " + Integer.toString(exitCode));
-                }
-            }
-            if (i == 0) {
-                SystemClock.sleep(1000);
-            }
+        Process managed;
+        synchronized (mProcessLock) {
+            mStopRequested = true;
+            managed = mProcess;
         }
-        if (isProcessAlive(managed)) {
-            Log.w(TAG, "killSyncthing: Managed Syncthing process still alive after signaling; destroying");
-            destroyManagedProcess(managed, true);
+
+        if (managed != null && !mUseRoot) {
+            // In non-root mode, mProcess is the direct Syncthing child handle.
+            terminateManagedProcess(managed);
+        }
+
+        // Verify and terminate any remaining owned daemon process (required in root mode
+        // where su may fork, and as orphan cleanup if a previous daemon outlived its handle).
+        killOrphanSyncthing(mContext, mUseRoot);
+
+        // If managed handle is still alive (e.g. root su wrapper or non-root fallback), terminate it now.
+        Process currentManaged;
+        synchronized (mProcessLock) {
+            currentManaged = mProcess;
+        }
+        if (currentManaged != null) {
+            terminateManagedProcess(currentManaged);
+        } else if (managed != null) {
+            terminateManagedProcess(managed);
         }
     }
 
@@ -797,6 +1143,9 @@ public class SyncthingRunnable implements Runnable {
                 String exportLine = "export " + entry.getKey() + "=" + shellQuote(entry.getValue()) + "\n";
                 suOut.write(exportLine.getBytes(Charsets.UTF_8));
             }
+            // Apply best-effort low I/O priority to the current shell PID immediately before exec,
+            // avoiding any post-launch PID scan or PID-reuse window.
+            suOut.write("/system/bin/ionice $$ be 7 >/dev/null 2>&1 || true\n".getBytes(Charsets.UTF_8));
             suOut.flush();
             // Exec will replace the su process image by Syncthing as execlp in C does.
             // Without using exec, the process will drop to the root shell as soon as Syncthing terminates like a normal shell does.
