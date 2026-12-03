@@ -1,8 +1,12 @@
 package com.nutomic.syncthingandroid.activities;
 
+import android.app.Dialog;
+
 import com.nutomic.syncthingandroid.service.SyncthingService.State;
 
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -224,5 +228,90 @@ public class StateDialogCoordinatorTest {
 
         coordinator.onDestroy();
         assertFalse(host.isLoadingDialogShowing());
+    }
+
+    @Test
+    public void finishingActivityStillDismissesVisibleDialogsDuringTeardown() {
+        RecordingHost host = new RecordingHost();
+        StateDialogCoordinator coordinator = new StateDialogCoordinator(host);
+
+        coordinator.onResume();
+        coordinator.onServiceStateChange(State.STARTING);
+        assertEquals(1, host.activeLoadingDialogs);
+
+        // Simulate a subclass calling finish() before StateDialogActivity receives ERROR.
+        host.activityAvailable = false;
+        coordinator.onServiceStateChange(State.ERROR);
+        assertEquals(0, host.activeLoadingDialogs);
+
+        // Same sequence for a visible disabled dialog when activity begins finishing.
+        host.activityAvailable = true;
+        coordinator.onServiceStateChange(State.DISABLED);
+        assertEquals(1, host.activeDisabledDialogs);
+
+        host.activityAvailable = false;
+        coordinator.onPause();
+        assertEquals(0, host.activeDisabledDialogs);
+    }
+
+    @Test
+    public void dismissDialogIfAttachedDismissesWhileFinishingButSkipsWhenDestroyed() {
+        AtomicInteger dismissCalls = new AtomicInteger(0);
+        Dialog showingDialog = new Dialog(null) {
+            private boolean mShowing = true;
+
+            @Override
+            public boolean isShowing() {
+                return mShowing;
+            }
+
+            @Override
+            public void dismiss() {
+                dismissCalls.incrementAndGet();
+                mShowing = false;
+            }
+        };
+
+        // Activity is finishing but not destroyed: dialog must still be dismissed.
+        StateDialogActivity.dismissDialogIfAttached(showingDialog, false);
+        assertEquals(1, dismissCalls.get());
+        assertFalse(showingDialog.isShowing());
+
+        // Already-dismissed dialog is a no-op.
+        StateDialogActivity.dismissDialogIfAttached(showingDialog, false);
+        assertEquals(1, dismissCalls.get());
+
+        // Destroyed activity must not call dismiss().
+        AtomicInteger destroyedDismissCalls = new AtomicInteger(0);
+        Dialog destroyedActivityDialog = new Dialog(null) {
+            @Override
+            public boolean isShowing() {
+                return true;
+            }
+
+            @Override
+            public void dismiss() {
+                destroyedDismissCalls.incrementAndGet();
+            }
+        };
+        StateDialogActivity.dismissDialogIfAttached(destroyedActivityDialog, true);
+        assertEquals(0, destroyedDismissCalls.get());
+
+        // Detached window IllegalArgumentException during teardown is absorbed safely.
+        AtomicInteger detachedDismissCalls = new AtomicInteger(0);
+        Dialog detachedDialog = new Dialog(null) {
+            @Override
+            public boolean isShowing() {
+                return true;
+            }
+
+            @Override
+            public void dismiss() {
+                detachedDismissCalls.incrementAndGet();
+                throw new IllegalArgumentException("View not attached to window manager");
+            }
+        };
+        StateDialogActivity.dismissDialogIfAttached(detachedDialog, false);
+        assertEquals(1, detachedDismissCalls.get());
     }
 }

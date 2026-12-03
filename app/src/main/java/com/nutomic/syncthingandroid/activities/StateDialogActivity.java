@@ -1,5 +1,6 @@
 package com.nutomic.syncthingandroid.activities;
 
+import android.app.Dialog;
 import android.content.ComponentName;
 import android.content.Intent;
 import androidx.databinding.DataBindingUtil;
@@ -205,7 +206,7 @@ public abstract class StateDialogActivity extends SyncthingActivity {
     }
 
     private void dismissDisabledDialog() {
-        Util.dismissDialogSafe(mDisabledDialog, this);
+        dismissDialogIfAttached(mDisabledDialog, this.isDestroyed());
         mDisabledDialog = null;
     }
 
@@ -253,8 +254,24 @@ public abstract class StateDialogActivity extends SyncthingActivity {
 
     private void dismissLoadingDialog() {
         cancelSlowLoadingCallback();
-        Util.dismissDialogSafe(mLoadingDialog, this);
+        dismissDialogIfAttached(mLoadingDialog, this.isDestroyed());
         mLoadingDialog = null;
+    }
+
+    /**
+     * Dismisses an activity-owned dialog even when {@link #isFinishing()} is already true,
+     * so teardown paths (such as {@code finish()} on {@code ERROR}) do not leak the dialog
+     * window while its token is still valid.
+     */
+    static void dismissDialogIfAttached(@Nullable Dialog dialog, boolean activityDestroyed) {
+        if (dialog == null || !dialog.isShowing() || activityDestroyed) {
+            return;
+        }
+        try {
+            dialog.dismiss();
+        } catch (IllegalArgumentException ignored) {
+            // Window was already detached during activity teardown.
+        }
     }
 
     private void cancelSlowLoadingCallback() {
