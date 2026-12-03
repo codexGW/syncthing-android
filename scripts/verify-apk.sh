@@ -81,12 +81,10 @@ ACTUAL_NDK_VERSION="$(python3 - "$NDK_PROPS" <<'PY'
 import sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     for line in fh:
-        line = line.strip()
-        if line.startswith("Pkg.Revision"):
-            parts = line.split("=", 1)
-            if len(parts) == 2:
-                print(parts[1].strip())
-                sys.exit(0)
+        key, sep, val = line.partition("=")
+        if sep and key.strip() == "Pkg.Revision":
+            print(val.strip())
+            sys.exit(0)
 print("")
 PY
 )"

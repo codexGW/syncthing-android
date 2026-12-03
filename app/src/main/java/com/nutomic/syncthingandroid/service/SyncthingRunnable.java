@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.inject.Inject;
 
@@ -62,6 +63,7 @@ public class SyncthingRunnable implements Runnable {
     private static final long SIGINT_WAIT_MS = 1000;
     private static final long SIGKILL_WAIT_MS = 3000;
     private static final long EXIT_POLL_STEP_MS = 100;
+    private static final long ROOT_IO_TIMEOUT_MS = 5000;
 
     private final Object mProcessLock = new Object();
     private Process mProcess;
@@ -188,10 +190,7 @@ public class SyncthingRunnable implements Runnable {
             }
             if (stopNow) {
                 Log.i(TAG, "Stop requested during Syncthing launch; terminating newly launched process");
-                terminateManagedProcess(process);
-                if (mUseRoot) {
-                    killOrphanSyncthing(mContext, true);
-                }
+                stopManagedAndOrphans(process);
                 return capturedStdOut;
             }
 
@@ -320,8 +319,10 @@ public class SyncthingRunnable implements Runnable {
     }
 
     /**
-     * Extracts the effective Syncthing home directory passed to a home/generate option
-     * (-home, --home, -generate, or their =VALUE forms), stopping before "--".
+     * Extracts the single unambiguous Syncthing ownership home directory passed via
+     * -home, --home, -generate (or their =VALUE forms), stopping at "--".
+     * Rejects missing/empty/"--" values and rejects any command line containing
+     * multiple or conflicting ownership options.
      */
     static String extractHomeOptionValue(List<String> cmdlineArgs) {
         if (cmdlineArgs == null || cmdlineArgs.size() < 2) {
@@ -331,23 +332,39 @@ public class SyncthingRunnable implements Runnable {
         for (int i = 1; i < cmdlineArgs.size(); i++) {
             String arg = cmdlineArgs.get(i);
             if (arg == null) {
-                continue;
+                return null;
             }
             if ("--".equals(arg)) {
                 break;
             }
+            String parsed = null;
+            boolean isOwnershipOption = false;
             if ("-home".equals(arg) || "--home".equals(arg) || "-generate".equals(arg)) {
-                if (i + 1 < cmdlineArgs.size()) {
-                    homeValue = cmdlineArgs.get(++i);
-                } else {
+                isOwnershipOption = true;
+                if (i + 1 >= cmdlineArgs.size()) {
                     return null;
                 }
+                parsed = cmdlineArgs.get(++i);
             } else if (arg.startsWith("-home=")) {
-                homeValue = arg.substring("-home=".length());
+                isOwnershipOption = true;
+                parsed = arg.substring("-home=".length());
             } else if (arg.startsWith("--home=")) {
-                homeValue = arg.substring("--home=".length());
+                isOwnershipOption = true;
+                parsed = arg.substring("--home=".length());
             } else if (arg.startsWith("-generate=")) {
-                homeValue = arg.substring("-generate=".length());
+                isOwnershipOption = true;
+                parsed = arg.substring("-generate=".length());
+            }
+
+            if (isOwnershipOption) {
+                if (parsed == null || parsed.isEmpty() || "--".equals(parsed)) {
+                    return null;
+                }
+                if (homeValue != null) {
+                    // Reject multiple/conflicting ownership options (e.g. -generate OTHER -home OURS).
+                    return null;
+                }
+                homeValue = parsed;
             }
         }
         return homeValue;
@@ -355,7 +372,7 @@ public class SyncthingRunnable implements Runnable {
 
     /**
      * Verifies that a candidate process belongs strictly to BOTH this package's binary
-     * executable AND this Android user profile's Syncthing home option.
+     * executable AND this Android user profile's unambiguous Syncthing home option.
      * Skips candidates whenever either identity check is unavailable.
      */
     static boolean matchesThisPackage(
@@ -376,8 +393,8 @@ public class SyncthingRunnable implements Runnable {
     }
 
     /**
-     * Splits raw NUL-delimited /proc/<pid>/cmdline bytes into argument tokens without
-     * losing NUL boundaries or breaking on embedded newlines/spaces.
+     * Splits raw NUL-delimited /proc/<pid>/cmdline bytes into argument tokens,
+     * preserving empty arguments (e.g. "a\0\0b\0" -> ["a", "", "b"]) and exact NUL boundaries.
      */
     static List<String> parseNullDelimitedArgs(byte[] data, int offset, int length) {
         if (data == null || length <= 0 || offset < 0 || offset + length > data.length) {
@@ -388,9 +405,7 @@ public class SyncthingRunnable implements Runnable {
         int start = offset;
         for (int i = offset; i < end; i++) {
             if (data[i] == 0) {
-                if (i > start) {
-                    args.add(new String(data, start, i - start, Charsets.UTF_8));
-                }
+                args.add(new String(data, start, i - start, Charsets.UTF_8));
                 start = i + 1;
             }
         }
@@ -577,29 +592,40 @@ public class SyncthingRunnable implements Runnable {
         return proc.exe.equals(currentExe) && proc.startTime.equals(currentStartTime);
     }
 
-    private static void killOrphanProcessesNonRoot(
+    /**
+     * Gracefully sends verified SIGINT first (including to the managed child so API 21
+     * Process.destroy() does not immediately SIGKILL it), waits for exit, then escalates
+     * to SIGKILL / forced destroy and confirms zero owned processes remain.
+     */
+    private static boolean killProcessesNonRoot(
+            Process managed,
             String targetBin,
             String targetBinCanon,
             String targetHome,
             String targetHomeCanon) {
         List<VerifiedProcess> targets = findOwnedProcessesNonRoot(
                 targetBin, targetBinCanon, targetHome, targetHomeCanon);
-        if (targets.isEmpty()) {
-            Log.d(TAG, "killOrphanProcessesNonRoot: Found no running instances of " + Constants.FILENAME_SYNCTHING_BINARY);
-            return;
-        }
 
         for (VerifiedProcess proc : targets) {
             verifyAndSignalNonRoot(proc, OsConstants.SIGINT, targetBin, targetBinCanon, targetHome, targetHomeCanon);
         }
 
-        long deadline = SystemClock.uptimeMillis() + SIGINT_WAIT_MS;
-        while (SystemClock.uptimeMillis() < deadline) {
-            boolean anyAlive = false;
-            for (VerifiedProcess proc : targets) {
-                if (isVerifiedProcessAliveNonRoot(proc)) {
-                    anyAlive = true;
-                    break;
+        // Only call Process.destroy() before the grace period on API 26+ (on API 21-25
+        // Android's ProcessImpl.destroy() sends SIGKILL immediately instead of SIGTERM).
+        if (managed != null && targets.isEmpty() && isProcessAlive(managed)
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            destroyManagedProcess(managed, false);
+        }
+
+        long intDeadline = SystemClock.uptimeMillis() + SIGINT_WAIT_MS;
+        while (SystemClock.uptimeMillis() < intDeadline) {
+            boolean anyAlive = isProcessAlive(managed);
+            if (!anyAlive) {
+                for (VerifiedProcess proc : targets) {
+                    if (isVerifiedProcessAliveNonRoot(proc)) {
+                        anyAlive = true;
+                        break;
+                    }
                 }
             }
             if (!anyAlive) {
@@ -610,27 +636,32 @@ public class SyncthingRunnable implements Runnable {
 
         List<VerifiedProcess> remaining = findOwnedProcessesNonRoot(
                 targetBin, targetBinCanon, targetHome, targetHomeCanon);
-        if (remaining.isEmpty()) {
-            return;
-        }
-
         for (VerifiedProcess proc : remaining) {
             verifyAndSignalNonRoot(proc, OsConstants.SIGKILL, targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        }
+        if (isProcessAlive(managed)) {
+            Log.w(TAG, "killProcessesNonRoot: Managed Syncthing process still alive after grace period; force-destroying");
+            destroyManagedProcess(managed, true);
         }
 
         long killDeadline = SystemClock.uptimeMillis() + SIGKILL_WAIT_MS;
         while (SystemClock.uptimeMillis() < killDeadline) {
-            if (findOwnedProcessesNonRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon).isEmpty()) {
-                return;
+            if (!isProcessAlive(managed)
+                    && findOwnedProcessesNonRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon).isEmpty()) {
+                return true;
             }
             SystemClock.sleep(EXIT_POLL_STEP_MS);
         }
 
+        boolean managedDead = !isProcessAlive(managed);
         List<VerifiedProcess> survivors = findOwnedProcessesNonRoot(
                 targetBin, targetBinCanon, targetHome, targetHomeCanon);
-        if (!survivors.isEmpty()) {
-            Log.w(TAG, "killOrphanProcessesNonRoot: " + survivors.size() + " owned process(es) still running after SIGKILL");
+        if (!managedDead || !survivors.isEmpty()) {
+            Log.w(TAG, "killProcessesNonRoot: Failed to confirm daemon exit (managedDead="
+                    + managedDead + ", survivors=" + survivors.size() + ")");
+            return false;
         }
+        return true;
     }
 
     private static int indexOfBytes(byte[] haystack, byte[] needle, int fromIndex) {
@@ -649,29 +680,62 @@ public class SyncthingRunnable implements Runnable {
         return -1;
     }
 
-    private static byte[] readUntilMarker(InputStream in, byte[] endMarker) throws IOException {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        byte[] chunk = new byte[4096];
-        int matchOffset = 0;
-        while (true) {
-            int read = in.read(chunk);
-            if (read == -1) {
-                return buffer.toByteArray();
+    /**
+     * Reads from the root shell stream until endMarker is observed, enforcing a strict timeout
+     * and throwing IOException if EOF occurs before the completion marker arrives.
+     */
+    static byte[] readUntilMarkerStrict(final InputStream in, final byte[] endMarker, long timeoutMs) throws IOException {
+        final AtomicReference<byte[]> resultRef = new AtomicReference<>();
+        final AtomicReference<IOException> errorRef = new AtomicReference<>();
+        Thread reader = new Thread(() -> {
+            try {
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                byte[] chunk = new byte[4096];
+                int matchOffset = 0;
+                while (true) {
+                    int read = in.read(chunk);
+                    if (read == -1) {
+                        errorRef.set(new IOException("Root shell reached EOF before completion marker"));
+                        return;
+                    }
+                    buffer.write(chunk, 0, read);
+                    byte[] current = buffer.toByteArray();
+                    int idx = indexOfBytes(current, endMarker, matchOffset);
+                    if (idx >= 0) {
+                        resultRef.set(Arrays.copyOf(current, idx));
+                        return;
+                    }
+                    matchOffset = Math.max(0, current.length - endMarker.length);
+                }
+            } catch (IOException e) {
+                errorRef.set(e);
             }
-            buffer.write(chunk, 0, read);
-            byte[] current = buffer.toByteArray();
-            int idx = indexOfBytes(current, endMarker, matchOffset);
-            if (idx >= 0) {
-                return Arrays.copyOf(current, idx);
-            }
-            matchOffset = Math.max(0, current.length - endMarker.length);
+        }, "SyncthingRootRead");
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            reader.join(timeoutMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for root shell marker", e);
         }
+        if (reader.isAlive()) {
+            throw new IOException("Timed out after " + timeoutMs + "ms waiting for root shell marker");
+        }
+        if (errorRef.get() != null) {
+            throw errorRef.get();
+        }
+        byte[] result = resultRef.get();
+        if (result == null) {
+            throw new IOException("Root shell did not produce completion marker");
+        }
+        return result;
     }
 
     /**
      * Parses raw NUL-preserving inspection output emitted by the root shell session.
-     * Each record is delimited using a per-invocation random nonce so raw cmdline bytes
-     * (including NUL separators and arbitrary whitespace/newlines) are preserved verbatim.
+     * Uses echo-framed markers (compatible with stock API 21 mksh without printf) and
+     * preserves raw /proc/<pid>/cmdline bytes verbatim between CMD_BEGIN and CMD_END.
      */
     static List<VerifiedProcess> parseRootScanOutput(
             byte[] rawOutput,
@@ -686,8 +750,8 @@ public class SyncthingRunnable implements Runnable {
             return matches;
         }
         byte[] recStart = ("__REC_" + nonce + "_START__\n").getBytes(Charsets.UTF_8);
-        byte[] exeTag = ("__REC_" + nonce + "_EXE__").getBytes(Charsets.UTF_8);
-        byte[] statTag = ("__REC_" + nonce + "_STAT__").getBytes(Charsets.UTF_8);
+        byte[] exeTag = ("__REC_" + nonce + "_EXE_BEGIN__\n").getBytes(Charsets.UTF_8);
+        byte[] statTag = ("__REC_" + nonce + "_STAT_BEGIN__\n").getBytes(Charsets.UTF_8);
         byte[] cmdBegin = ("__REC_" + nonce + "_CMD_BEGIN__\n").getBytes(Charsets.UTF_8);
         byte[] cmdEnd = ("\n__REC_" + nonce + "_CMD_END__\n").getBytes(Charsets.UTF_8);
 
@@ -746,7 +810,7 @@ public class SyncthingRunnable implements Runnable {
             String targetBinCanon,
             String targetHome,
             String targetHomeCanon) throws IOException {
-        // Uses only stock Android API 21+ shell builtins/utilities (no tr, awk, or grep).
+        // Uses only stock Android API 21+ shell builtins/utilities (echo, readlink, cat — no printf, tr, awk, or grep).
         String scanDone = "__SCAN_DONE_" + nonce + "__\n";
         String script = ""
                 + "inspect_pid() {\n"
@@ -758,9 +822,17 @@ public class SyncthingRunnable implements Runnable {
                 + "  [ -n \"$exe\" ] || return\n"
                 + "  stat=$(cat \"/proc/$p/stat\" 2>/dev/null || true)\n"
                 + "  [ -n \"$stat\" ] || return\n"
-                + "  printf '__REC_" + nonce + "_START__\\n%s\\n__REC_" + nonce + "_EXE__%s\\n__REC_" + nonce + "_STAT__%s\\n__REC_" + nonce + "_CMD_BEGIN__\\n' \"$p\" \"$exe\" \"$stat\"\n"
+                + "  echo '__REC_" + nonce + "_START__'\n"
+                + "  echo \"$p\"\n"
+                + "  echo '__REC_" + nonce + "_EXE_BEGIN__'\n"
+                + "  readlink \"/proc/$p/exe\" 2>/dev/null || true\n"
+                + "  echo '__REC_" + nonce + "_STAT_BEGIN__'\n"
+                + "  cat \"/proc/$p/stat\" 2>/dev/null || true\n"
+                + "  echo ''\n"
+                + "  echo '__REC_" + nonce + "_CMD_BEGIN__'\n"
                 + "  cat \"/proc/$p/cmdline\" 2>/dev/null || true\n"
-                + "  printf '\\n__REC_" + nonce + "_CMD_END__\\n'\n"
+                + "  echo ''\n"
+                + "  echo '__REC_" + nonce + "_CMD_END__'\n"
                 + "}\n"
                 + "seen=\" \"\n"
                 + "for d in /proc/[0-9]*; do\n"
@@ -776,10 +848,10 @@ public class SyncthingRunnable implements Runnable {
                 + "      ;;\n"
                 + "  esac\n"
                 + "done\n"
-                + "printf '__SCAN_DONE_" + nonce + "__\\n'\n";
+                + "echo '__SCAN_DONE_" + nonce + "__'\n";
         suOut.write(script.getBytes(Charsets.UTF_8));
         suOut.flush();
-        byte[] raw = readUntilMarker(suIn, scanDone.getBytes(Charsets.UTF_8));
+        byte[] raw = readUntilMarkerStrict(suIn, scanDone.getBytes(Charsets.UTF_8), ROOT_IO_TIMEOUT_MS);
         return parseRootScanOutput(
                 raw, nonce, selfPid, targetBin, targetBinCanon, targetHome, targetHomeCanon);
     }
@@ -817,17 +889,18 @@ public class SyncthingRunnable implements Runnable {
                     .append(shellQuote(proc.exe)).append(' ')
                     .append(shellQuote(proc.startTime)).append('\n');
         }
-        script.append("printf '__SIG_DONE_").append(nonce).append("__\\n'\n");
+        script.append("echo '__SIG_DONE_").append(nonce).append("__'\n");
         suOut.write(script.toString().getBytes(Charsets.UTF_8));
         suOut.flush();
-        readUntilMarker(suIn, sigDone.getBytes(Charsets.UTF_8));
+        readUntilMarkerStrict(suIn, sigDone.getBytes(Charsets.UTF_8), ROOT_IO_TIMEOUT_MS);
     }
 
     /**
      * Runs orphan discovery, NUL-safe identity verification, in-session re-verified signalling,
      * and post-kill exit confirmation inside a single persistent root shell session.
+     * Returns true only when zero verified owned processes are confirmed running.
      */
-    private static void killOrphanProcessesAsRoot(
+    private static boolean killOrphanProcessesAsRoot(
             String targetBin,
             String targetBinCanon,
             String targetHome,
@@ -847,7 +920,7 @@ public class SyncthingRunnable implements Runnable {
                     targetBin, targetBinCanon, targetHome, targetHomeCanon);
             if (targets.isEmpty()) {
                 Log.d(TAG, "killOrphanProcessesAsRoot: Found no running instances of " + Constants.FILENAME_SYNCTHING_BINARY);
-                return;
+                return true;
             }
 
             String sigIntNonce = UUID.randomUUID().toString().replace("-", "");
@@ -862,7 +935,7 @@ public class SyncthingRunnable implements Runnable {
                         suOut, suIn, pollNonce, selfPid,
                         targetBin, targetBinCanon, targetHome, targetHomeCanon);
                 if (remaining.isEmpty()) {
-                    return;
+                    return true;
                 }
             }
 
@@ -878,13 +951,16 @@ public class SyncthingRunnable implements Runnable {
                             suOut, suIn, pollNonce, selfPid,
                             targetBin, targetBinCanon, targetHome, targetHomeCanon);
                     if (remaining.isEmpty()) {
-                        return;
+                        return true;
                     }
                 }
                 Log.w(TAG, "killOrphanProcessesAsRoot: " + remaining.size() + " owned process(es) still running after SIGKILL");
+                return false;
             }
+            return true;
         } catch (IOException e) {
             Log.w(TAG, "Failed to verify/signal Syncthing processes via root", e);
+            return false;
         } finally {
             if (suOut != null) {
                 try {
@@ -911,12 +987,14 @@ public class SyncthingRunnable implements Runnable {
     /**
      * Finds and terminates any verified orphan Syncthing daemon owned by this package and
      * Android user profile. Safe to call even when no {@link SyncthingRunnable} instance exists.
+     *
+     * @return true only when zero verified owned processes are confirmed running.
      */
-    public static void killOrphanSyncthing(Context context, SharedPreferences preferences) {
-        killOrphanSyncthing(context, isRootModeEnabled(preferences));
+    public static boolean killOrphanSyncthing(Context context, SharedPreferences preferences) {
+        return killOrphanSyncthing(context, isRootModeEnabled(preferences));
     }
 
-    private static void killOrphanSyncthing(Context context, boolean useRoot) {
+    private static boolean killOrphanSyncthing(Context context, boolean useRoot) {
         File syncthingBinary = Constants.getSyncthingBinary(context);
         File filesDir = context.getFilesDir();
         String targetBin = syncthingBinary.getPath();
@@ -925,9 +1003,9 @@ public class SyncthingRunnable implements Runnable {
         String targetHomeCanon = canonicalPath(filesDir);
 
         if (useRoot) {
-            killOrphanProcessesAsRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon);
+            return killOrphanProcessesAsRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon);
         } else {
-            killOrphanProcessesNonRoot(targetBin, targetBinCanon, targetHome, targetHomeCanon);
+            return killProcessesNonRoot(null, targetBin, targetBinCanon, targetHome, targetHomeCanon);
         }
     }
 
@@ -980,51 +1058,55 @@ public class SyncthingRunnable implements Runnable {
         return !isProcessAlive(process);
     }
 
-    private static void terminateManagedProcess(Process process) {
-        if (!isProcessAlive(process)) {
-            return;
+    private boolean stopManagedAndOrphans(Process managed) {
+        File filesDir = mContext.getFilesDir();
+        String targetBin = mSyncthingBinary.getPath();
+        String targetBinCanon = canonicalPath(mSyncthingBinary);
+        String targetHome = filesDir.getAbsolutePath();
+        String targetHomeCanon = canonicalPath(filesDir);
+
+        if (!mUseRoot) {
+            return killProcessesNonRoot(managed, targetBin, targetBinCanon, targetHome, targetHomeCanon);
         }
-        Log.d(TAG, "terminateManagedProcess: Stopping managed Syncthing process");
-        destroyManagedProcess(process, false);
-        if (waitForProcessExit(process, SIGINT_WAIT_MS)) {
-            return;
+
+        // In root mode, su may fork or exec; terminate verified root daemon first, then ensure
+        // the su client handle itself has exited.
+        boolean orphansCleared = killOrphanProcessesAsRoot(
+                targetBin, targetBinCanon, targetHome, targetHomeCanon);
+        if (managed != null && isProcessAlive(managed)) {
+            destroyManagedProcess(managed, false);
+            if (!waitForProcessExit(managed, SIGINT_WAIT_MS)) {
+                destroyManagedProcess(managed, true);
+                waitForProcessExit(managed, SIGKILL_WAIT_MS);
+            }
         }
-        Log.w(TAG, "terminateManagedProcess: Managed Syncthing process still alive; force-destroying");
-        destroyManagedProcess(process, true);
-        waitForProcessExit(process, SIGKILL_WAIT_MS);
+        return orphansCleared && !isProcessAlive(managed);
     }
 
     /**
      * Stops this instance's managed Syncthing process (or records a pending stop if launch
      * is still in progress) and confirms any verified orphan owned by this package/profile
      * has exited before returning.
+     *
+     * @return true only when managed process exit and zero owned processes are confirmed.
      */
-    public void killSyncthing() {
+    public boolean killSyncthing() {
         Process managed;
         synchronized (mProcessLock) {
             mStopRequested = true;
             managed = mProcess;
         }
 
-        if (managed != null && !mUseRoot) {
-            // In non-root mode, mProcess is the direct Syncthing child handle.
-            terminateManagedProcess(managed);
-        }
+        boolean stopped = stopManagedAndOrphans(managed);
 
-        // Verify and terminate any remaining owned daemon process (required in root mode
-        // where su may fork, and as orphan cleanup if a previous daemon outlived its handle).
-        killOrphanSyncthing(mContext, mUseRoot);
-
-        // If managed handle is still alive (e.g. root su wrapper or non-root fallback), terminate it now.
         Process currentManaged;
         synchronized (mProcessLock) {
             currentManaged = mProcess;
         }
-        if (currentManaged != null) {
-            terminateManagedProcess(currentManaged);
-        } else if (managed != null) {
-            terminateManagedProcess(managed);
+        if (currentManaged != null && currentManaged != managed) {
+            stopped = stopManagedAndOrphans(currentManaged) && stopped;
         }
+        return stopped;
     }
 
     /**
@@ -1144,8 +1226,10 @@ public class SyncthingRunnable implements Runnable {
                 suOut.write(exportLine.getBytes(Charsets.UTF_8));
             }
             // Apply best-effort low I/O priority to the current shell PID immediately before exec,
-            // avoiding any post-launch PID scan or PID-reuse window.
-            suOut.write("/system/bin/ionice $$ be 7 >/dev/null 2>&1 || true\n".getBytes(Charsets.UTF_8));
+            // preferring Toybox iorenice with legacy toolbox ionice fallback (no post-launch PID scan).
+            suOut.write(("if command -v iorenice >/dev/null 2>&1; then iorenice \"$$\" be 7 >/dev/null 2>&1 || true; "
+                    + "elif [ -x /system/bin/ionice ]; then /system/bin/ionice \"$$\" be 7 >/dev/null 2>&1 || true; fi\n")
+                    .getBytes(Charsets.UTF_8));
             suOut.flush();
             // Exec will replace the su process image by Syncthing as execlp in C does.
             // Without using exec, the process will drop to the root shell as soon as Syncthing terminates like a normal shell does.

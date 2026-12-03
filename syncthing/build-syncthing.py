@@ -99,11 +99,9 @@ def read_ndk_revision(ndk_home):
         fail('NDK source.properties not found at %s', props_path)
     with open(props_path) as file_handle:
         for line in file_handle:
-            line = line.strip()
-            if line.startswith('Pkg.Revision'):
-                parts = line.split('=', 1)
-                if len(parts) == 2:
-                    return parts[1].strip()
+            key, sep, val = line.partition('=')
+            if sep and key.strip() == 'Pkg.Revision':
+                return val.strip()
     fail('Pkg.Revision not found in %s', props_path)
 
 
