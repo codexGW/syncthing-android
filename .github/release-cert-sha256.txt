@@ -1,0 +1,2 @@
+# Expected SHA-256 certificate fingerprint (DER) of the production release signing key
+1bf36d9e37f3ae10ce9a3abd7aa4211adceff6dd758069e51d50f3c7e9b2aaa4
