@@ -2,8 +2,6 @@ import org.gradle.configurationcache.extensions.capitalized
 
 plugins {
     id("com.android.application")
-    id("com.github.ben-manes.versions")
-    id("com.github.triplet.play") version "3.7.0"
 }
 
 dependencies {
@@ -86,30 +84,6 @@ android {
             useLegacyPackaging = true
         }
     }
-}
-
-play {
-    serviceAccountCredentials.set(
-        file(System.getenv("SYNCTHING_RELEASE_PLAY_ACCOUNT_CONFIG_FILE") ?: "keys.json")
-    )
-    track.set("beta")
-}
-
-/**
- * Some languages are not supported by Google Play, so we ignore them.
- */
-tasks.register<Delete>("deleteUnsupportedPlayTranslations") {
-    delete(
-        "src/main/play/listings/de_DE/",
-        "src/main/play/listings/el-EL/",
-        "src/main/play/listings/en/",
-        "src/main/play/listings/eo/",
-        "src/main/play/listings/eu/",
-        "src/main/play/listings/nb/",
-        "src/main/play/listings/nl_BE/",
-        "src/main/play/listings/nn/",
-        "src/main/play/listings/ta/",
-    )
 }
 
 project.afterEvaluate {

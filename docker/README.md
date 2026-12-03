@@ -1,15 +1,44 @@
-# How to use this
+# Docker build environment
 
-## Create the builder image
+This `Dockerfile` provides the pinned Android SDK/NDK, JDK, and Go toolchain used by both local builds and GitHub Actions CI.
 
-From inside the checked out syncthing-android repository, run:
+## Prerequisites
 
-`docker build -t syncthing-android-builder:latest -f ./docker/Dockerfile .`
+Initialize the Syncthing core submodule first:
+
+```bash
+git submodule update --init
+```
+
+## Build the image
+
+From the repository root:
+
+```bash
+docker build -t st-android-builder -f docker/Dockerfile .
+```
 
 ## Build the app
 
-1. From inside the checked out syncthing-android repository, run:
-   `git submodule init; git submodule update`
-2. Actual build:
-   `docker run --rm -v /tmp/syncthing-android:/mnt syncthing-android-builder ./gradlew buildNative assembleDebug`
-3. Retrieve APKs from ./app/build/outputs
+Run Gradle inside the container using your host UID/GID so build outputs are owned by your user (the image configures writable cache defaults under `/tmp`):
+
+```bash
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/mnt" -w /mnt st-android-builder \
+  ./gradlew --no-daemon buildNative lintDebug testDebugUnitTest assembleDebug assembleRelease
+```
+
+To persist Gradle and Go caches across container runs, mount a host cache directory and point the cache environment variables at it:
+
+```bash
+mkdir -p "$HOME/.cache/st-android-builder"
+docker run --rm -u "$(id -u):$(id -g)" \
+  -v "$PWD:/mnt" \
+  -v "$HOME/.cache/st-android-builder:/cache" \
+  -e GRADLE_USER_HOME=/cache/gradle \
+  -e GOCACHE=/cache/gocache \
+  -e GOPATH=/cache/gopath \
+  -w /mnt st-android-builder \
+  ./gradlew --no-daemon buildNative lintDebug testDebugUnitTest assembleDebug assembleRelease
+```
+
+Built APKs are written under `app/build/outputs/apk/`.

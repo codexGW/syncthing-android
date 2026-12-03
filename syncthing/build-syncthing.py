@@ -12,7 +12,6 @@ PLATFORM_DIRS = {
     'Darwin': 'darwin-x86_64',
 }
 
-# The values here must correspond with those in ../docker/prebuild.sh
 BUILD_TARGETS = [
     {
         'arch': 'arm',
@@ -77,13 +76,21 @@ min_sdk = get_min_sdk(project_dir)
 
 # Make sure all tags are available for git describe
 # https://github.com/syncthing/syncthing-android/issues/872
-subprocess.check_call([
+if subprocess.call([
     'git',
     '-C',
     syncthing_dir,
-    'fetch',
-    '--tags'
-])
+    'describe',
+    '--tags',
+    '--exact-match',
+], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+    subprocess.check_call([
+        'git',
+        '-C',
+        syncthing_dir,
+        'fetch',
+        '--tags',
+    ])
 
 for target in BUILD_TARGETS:
 

@@ -1,56 +1,73 @@
-FROM eclipse-temurin:11-jdk-jammy
+FROM eclipse-temurin:11-jdk-jammy@sha256:fa06af5287b6a06f90151cc8f1cedd3572616bba9ce73c0adc9f0591f4a9dba8
 
-ENV GO_VERSION 1.22.7
+ENV GO_VERSION=1.22.7
+ARG GO_SHA256=fc5d49b7a5035f1f1b265c17aa86e9819e6dc9af8260ad61430ee7fbe27881bb
 
-# Can be found scrolling down on this page:
 # https://developer.android.com/studio/index.html#command-tools
 ARG ANDROID_SDK_FILENAME=commandlinetools-linux-9123335_latest.zip
+ARG ANDROID_SDK_SHA256=0bebf59339eaa534f4217f8aa0972d14dc49e7207be225511073c661ae01da0a
+
 WORKDIR /opt
 
-# The '--reinstall' combined with 'build-essentials' is necessary for cgo
-# compilation of go std libs to work. A terrible, arcane hack to solve arkane
-# cgo issues - almost fitting.
-RUN apt-get update && apt-get install --reinstall --no-install-recommends -y build-essential gcc unzip git gnupg python3
+# The '--reinstall' combined with 'build-essential' is necessary for cgo
+# compilation of go std libs to work.
+RUN apt-get update && \
+    apt-get install --reinstall --no-install-recommends -y \
+      build-essential \
+      ca-certificates \
+      gcc \
+      git \
+      gnupg \
+      python3 \
+      unzip \
+      wget && \
+    rm -rf /var/lib/apt/lists/* && \
+    git config --system --add safe.directory '*'
 
-# Install Go
-RUN wget -nv https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz && \
-    tar -zxf go${GO_VERSION}.linux-amd64.tar.gz && \
-    rm go${GO_VERSION}.linux-amd64.tar.gz
-ENV GOROOT /opt/go
-ENV PATH /opt/go/bin:${PATH}
+# Install Go (exact version + SHA-256 verification)
+RUN wget -nv "https://dl.google.com/go/go${GO_VERSION}.linux-amd64.tar.gz" && \
+    echo "${GO_SHA256}  go${GO_VERSION}.linux-amd64.tar.gz" | sha256sum -c - && \
+    tar -zxf "go${GO_VERSION}.linux-amd64.tar.gz" && \
+    rm "go${GO_VERSION}.linux-amd64.tar.gz"
 
-# Install Android SDK manager
-RUN mkdir -p /opt/android-sdk && cd /opt/android-sdk && \
-    wget -q https://dl.google.com/android/repository/${ANDROID_SDK_FILENAME} && \
-    unzip -q ${ANDROID_SDK_FILENAME} && \
-    rm ${ANDROID_SDK_FILENAME}
-ENV ANDROID_HOME /opt/android-sdk
+ENV GOROOT=/opt/go \
+    GOTOOLCHAIN=local \
+    PATH=/opt/go/bin:${PATH}
 
-ARG SDKMANAGER="${ANDROID_HOME}/cmdline-tools/bin/sdkmanager --sdk_root=${ANDROID_HOME}"
+# Install Android SDK command-line tools (SHA-256 verified)
+ENV ANDROID_HOME=/opt/android-sdk
+RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" && \
+    wget -q -O "/tmp/${ANDROID_SDK_FILENAME}" "https://dl.google.com/android/repository/${ANDROID_SDK_FILENAME}" && \
+    echo "${ANDROID_SDK_SHA256}  /tmp/${ANDROID_SDK_FILENAME}" | sha256sum -c - && \
+    unzip -q "/tmp/${ANDROID_SDK_FILENAME}" -d "${ANDROID_HOME}/cmdline-tools" && \
+    mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest" && \
+    rm "/tmp/${ANDROID_SDK_FILENAME}"
 
-# Accept the SDK license, as we can't install packages otherwise
-RUN yes | $SDKMANAGER --licenses > /dev/null
+ARG SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --sdk_root=${ANDROID_HOME}"
 
-# NDK version
-ENV NDK_VERSION 25.2.9519653
+# Accept SDK licenses before installing packages
+RUN (yes || true) | $SDKMANAGER --licenses > /dev/null
 
-# Install other android packages, including NDK
-RUN $SDKMANAGER tools platform-tools "build-tools;34.0.0" "platforms;android-34" "extras;android;m2repository" "ndk;${NDK_VERSION}"
+# NDK version (must stay aligned with root build.gradle.kts ndkVersionShared)
+ENV NDK_VERSION=25.2.9519653
+
+# Install required Android SDK packages and NDK (obsolete 'tools' package dropped)
+RUN $SDKMANAGER \
+      "platform-tools" \
+      "build-tools;34.0.0" \
+      "platforms;android-34" \
+      "extras;android;m2repository" \
+      "ndk;${NDK_VERSION}"
 
 # Accept licenses of newly installed packages
-RUN yes | $SDKMANAGER --licenses
+RUN (yes || true) | $SDKMANAGER --licenses > /dev/null
 
-# Enable prebuild mode
-ENV SYNCTHING_ANDROID_PREBUILT 1
-
-# Set location of go cache
-ENV GOCACHE /opt/gocache
-
-# Set location of GOPATH to persist packages for module builds in GOPATH/pkg/mod
-ENV GOPATH /opt/gopath
-
-# Run prebuild script (will prebuild stuff into the image if env var is set)
-ADD . /opt/syncthing-android
-RUN /opt/syncthing-android/docker/prebuild.sh
+# Writable cache defaults for host-UID bind-mount runs (-u "$(id -u):$(id -g)")
+ENV HOME=/tmp \
+    ANDROID_USER_HOME=/tmp/android \
+    GRADLE_USER_HOME=/tmp/gradle \
+    GRADLE_OPTS="-Duser.home=/tmp" \
+    GOCACHE=/tmp/gocache \
+    GOPATH=/tmp/gopath
 
 WORKDIR /mnt
