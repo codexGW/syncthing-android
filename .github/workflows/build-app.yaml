@@ -39,12 +39,17 @@ jobs:
 
       - name: Build, lint, and test
         run: |
+          mkdir -p "$RUNNER_TEMP/st-builder-cache"
           docker run --rm \
             -u "$(id -u):$(id -g)" \
             -e BUILD_USER \
             -e BUILD_HOST \
             -e SYNCTHING_ABIS \
+            -e GRADLE_USER_HOME=/cache/gradle \
+            -e GOCACHE=/cache/gocache \
+            -e GOPATH=/cache/gopath \
             -v "$PWD:/mnt" \
+            -v "$RUNNER_TEMP/st-builder-cache:/cache" \
             -w /mnt \
             st-android-builder:ci \
             bash -euo pipefail -c '
@@ -55,10 +60,11 @@ jobs:
               )
               SYNCTHING_LIVE_CORE_BIN=/tmp/syncthing-host \
                 ./gradlew --no-daemon -DSYNCTHING_LIVE_CORE_BIN=/tmp/syncthing-host \
+                -PallowUnsignedRelease=true \
                 buildNative lintDebug testDebugUnitTest assembleDebug assembleRelease
             '
 
-      - name: Verify packaged APKs (ELF, ABI, manifest, and packaging gate)
+      - name: Verify packaged APKs (ELF, ABI, manifest, and packaging checks)
         run: |
           docker run --rm \
             -u "$(id -u):$(id -g)" \
@@ -88,6 +94,636 @@ jobs:
         with:
           name: syncthing-android-release-unsigned.apk
           path: app/build/outputs/apk/release/app-release-unsigned.apk
+
+      - name: Verify fail-closed signing and release script
+        run: |
+          set -euo pipefail
+
+          expect_fail_containing() {
+            local expected=()
+            while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+              expected+=("$1")
+              shift
+            done
+            if [ "${1:-}" != "--" ] || [ "${#expected[@]}" -eq 0 ]; then
+              echo "INTERNAL ERROR: expect_fail_containing <substr...> -- <cmd...>" >&2
+              exit 2
+            fi
+            shift
+            local out rc needle
+            set +e
+            out="$("$@" 2>&1)"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "FAIL: Command unexpectedly succeeded: $*" >&2
+              printf '%s\n' "$out" >&2
+              exit 1
+            fi
+            for needle in "${expected[@]}"; do
+              if ! grep -Fq -- "$needle" <<< "$out"; then
+                echo "FAIL: Command failed (rc=${rc}) without expected diagnostic: ${needle}" >&2
+                printf '%s\n' "$out" >&2
+                exit 1
+              fi
+            done
+            echo "PASS (expected failure matched): ${expected[*]}"
+          }
+
+          echo "=== 1. Derive expected versions from app/build.gradle.kts and verify check-version.bash ==="
+          VERSION_INFO="$(python3 - app/build.gradle.kts <<'PY'
+          import re
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              content = fh.read()
+
+          name_matches = re.findall(r'^[ \t]*versionName[ \t]*=[ \t]*"([^"]+)"[ \t]*$', content, re.MULTILINE)
+          code_matches = re.findall(r'^[ \t]*val[ \t]+baseVersionCode[ \t]*=[ \t]*([0-9]+)[ \t]*$', content, re.MULTILINE)
+          if len(name_matches) != 1 or len(code_matches) != 1:
+              print("ERROR: Could not uniquely parse versionName/baseVersionCode from app/build.gradle.kts", file=sys.stderr)
+              sys.exit(1)
+
+          vname = name_matches[0]
+          vcode = int(code_matches[0])
+          parts = vname.split(".")
+          if len(parts) != 4 or not all(p.isdigit() for p in parts):
+              print(f"ERROR: Unexpected versionName format: {vname!r}", file=sys.stderr)
+              sys.exit(1)
+          major, minor, patch, n = (int(p) for p in parts)
+          expected_vcode = major * 1_000_000 + minor * 10_000 + patch * 100 + n
+          if vcode != expected_vcode:
+              print(f"ERROR: baseVersionCode {vcode} != formula {expected_vcode} for {vname}", file=sys.stderr)
+              sys.exit(1)
+
+          print(vname, vcode, f"{major}.{minor}.{patch}", vcode - 1)
+          PY
+          )"
+          read -r EXPECTED_VERSION_NAME BASE_VERSION_CODE CORE_VERSION REHEARSAL_VERSION_CODE <<< "$VERSION_INFO"
+          echo "Derived versionName=${EXPECTED_VERSION_NAME} baseVersionCode=${BASE_VERSION_CODE} core=${CORE_VERSION} rehearsalVersionCode=${REHEARSAL_VERSION_CODE}"
+
+          ./scripts/check-version.bash "$EXPECTED_VERSION_NAME"
+          expect_fail_containing "1 <= N <= 99" -- ./scripts/check-version.bash "${CORE_VERSION}.0"
+          expect_fail_containing "1 <= N <= 99" -- ./scripts/check-version.bash "${CORE_VERSION}.100"
+          expect_fail_containing "1 <= N <= 99" -- ./scripts/check-version.bash "${CORE_VERSION}.999999999999999999999"
+
+          echo "=== 2-6. Verify Gradle fail-closed signing rules ==="
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e BUILD_USER \
+            -e BUILD_HOST \
+            -e SYNCTHING_ABIS \
+            -e GRADLE_USER_HOME=/cache/gradle \
+            -e GOCACHE=/cache/gocache \
+            -e GOPATH=/cache/gopath \
+            -v "$PWD:/mnt" \
+            -v "$RUNNER_TEMP/st-builder-cache:/cache" \
+            -w /mnt \
+            st-android-builder:ci \
+            bash -euo pipefail -c '
+              expect_fail_containing() {
+                local expected=()
+                while [ $# -gt 0 ] && [ "$1" != "--" ]; do
+                  expected+=("$1")
+                  shift
+                done
+                if [ "${1:-}" != "--" ] || [ "${#expected[@]}" -eq 0 ]; then
+                  echo "INTERNAL ERROR: expect_fail_containing <substr...> -- <cmd...>" >&2
+                  exit 2
+                fi
+                shift
+                local out rc needle
+                set +e
+                out="$("$@" 2>&1)"
+                rc=$?
+                set -e
+                if [ "$rc" -eq 0 ]; then
+                  echo "FAIL: Command unexpectedly succeeded: $*" >&2
+                  printf "%s\n" "$out" >&2
+                  exit 1
+                fi
+                for needle in "${expected[@]}"; do
+                  if ! grep -Fq -- "$needle" <<< "$out"; then
+                    echo "FAIL: Command failed (rc=${rc}) without expected diagnostic: ${needle}" >&2
+                    printf "%s\n" "$out" >&2
+                    exit 1
+                  fi
+                done
+                echo "PASS (expected failure matched): ${expected[*]}"
+              }
+
+              echo "[2] Bare assembleDebug without signing env or -PallowUnsignedRelease must succeed"
+              ./gradlew --no-daemon assembleDebug
+
+              echo "[3] Bare assembleRelease without signing env must fail with missing env vars diagnostic"
+              expect_fail_containing \
+                "missing or blank: SYNCTHING_RELEASE_STORE_FILE, SYNCTHING_RELEASE_KEY_ALIAS, SIGNING_PASSWORD" -- \
+                ./gradlew --no-daemon assembleRelease
+
+              echo "[4a] Bare assembleRelease with incomplete signing env must fail naming missing vars"
+              expect_fail_containing \
+                "missing or blank: SYNCTHING_RELEASE_KEY_ALIAS, SIGNING_PASSWORD" -- \
+                env SYNCTHING_RELEASE_STORE_FILE=/tmp/nonexistent.p12 \
+                ./gradlew --no-daemon assembleRelease
+
+              echo "[4b] Bare assembleRelease with all 3 signing vars set but nonexistent keystore must fail"
+              expect_fail_containing \
+                "Release signing keystore SYNCTHING_RELEASE_STORE_FILE is not a readable regular file: /tmp/nonexistent.p12" -- \
+                env SYNCTHING_RELEASE_STORE_FILE=/tmp/nonexistent.p12 \
+                    SYNCTHING_RELEASE_KEY_ALIAS=ci-release \
+                    SIGNING_PASSWORD=ci-pass \
+                ./gradlew --no-daemon assembleRelease
+
+              echo "[5a] assembleRelease -PallowUnsignedRelease=true with any signing env var set must fail"
+              expect_fail_containing \
+                "cannot be used while release signing environment variable(s) are set (SYNCTHING_RELEASE_KEY_ALIAS)" -- \
+                env SYNCTHING_RELEASE_KEY_ALIAS=dummy \
+                ./gradlew --no-daemon assembleRelease -PallowUnsignedRelease=true
+
+              echo "[5b] assembleRelease -PallowUnsignedRelease=true with empty signing env var set must fail"
+              expect_fail_containing \
+                "cannot be used while release signing environment variable(s) are set (SYNCTHING_RELEASE_STORE_FILE)" -- \
+                env SYNCTHING_RELEASE_STORE_FILE="" \
+                ./gradlew --no-daemon assembleRelease -PallowUnsignedRelease=true
+
+              echo "[6a] assembleRelease -PallowUnsignedRelease=true -PreleaseRehearsal=true must fail"
+              expect_fail_containing \
+                "Refusing unsigned rehearsal build: -PallowUnsignedRelease=true cannot be combined with -PreleaseRehearsal=true" -- \
+                ./gradlew --no-daemon assembleRelease -PallowUnsignedRelease=true -PreleaseRehearsal=true
+
+              echo "[6b] Invalid boolean values for -PallowUnsignedRelease / -PreleaseRehearsal must fail (tested on assembleDebug)"
+              expect_fail_containing \
+                "Invalid value '\''invalid'\'' for Gradle property '\''-PallowUnsignedRelease'\''" -- \
+                ./gradlew --no-daemon assembleDebug -PallowUnsignedRelease=invalid
+              expect_fail_containing \
+                "Invalid value '\''invalid'\'' for Gradle property '\''-PreleaseRehearsal'\''" -- \
+                ./gradlew --no-daemon assembleDebug -PreleaseRehearsal=invalid
+            '
+
+          echo "=== 7. End-to-end scripts/release.sh self-test with throwaway PKCS12 keystore ==="
+          TMP_RELEASE_TEST="$(mktemp -d)"
+          TEMP_HARDLINK_ARCHIVE_DIR=""
+          TEMP_UNTRACKED_FILE=""
+          TEMP_WORKTREE_DIR=""
+          ORIG_SHOW_UNTRACKED_SET=false
+          ORIG_SHOW_UNTRACKED_VAL=""
+          if ORIG_SHOW_UNTRACKED_VAL="$(git config --local --get status.showUntrackedFiles 2>/dev/null)"; then
+            ORIG_SHOW_UNTRACKED_SET=true
+          fi
+
+          cleanup_release_test() {
+            if [ -n "$TEMP_UNTRACKED_FILE" ]; then
+              rm -f "$TEMP_UNTRACKED_FILE" || true
+            fi
+            if [ "$ORIG_SHOW_UNTRACKED_SET" = true ]; then
+              git config --local status.showUntrackedFiles "$ORIG_SHOW_UNTRACKED_VAL" || true
+            else
+              git config --local --unset status.showUntrackedFiles 2>/dev/null || true
+            fi
+            if [ -n "$TEMP_WORKTREE_DIR" ]; then
+              git worktree remove --force "$TEMP_WORKTREE_DIR" 2>/dev/null || true
+            fi
+            if [ -n "$TEMP_HARDLINK_ARCHIVE_DIR" ]; then
+              rm -rf "$TEMP_HARDLINK_ARCHIVE_DIR" || true
+            fi
+            rm -rf "$TMP_RELEASE_TEST" || true
+          }
+          trap cleanup_release_test EXIT
+
+          TEST_KEYSTORE="${TMP_RELEASE_TEST}/ci-throwaway-release.p12"
+          TEST_ALIAS="ci-release"
+          TEST_PASS="ci-throwaway-signing-pass"
+          TEST_FP_FILE="${TMP_RELEASE_TEST}/release-cert-sha256.txt"
+          TEST_WRONG_FP_FILE="${TMP_RELEASE_TEST}/wrong-cert-sha256.txt"
+          TEST_ARCHIVE_DIR="${TMP_RELEASE_TEST}/archive"
+
+          EXPECTED_RELEASE_APK="syncthing-android-v${EXPECTED_VERSION_NAME}-arm64-v8a.apk"
+          EXPECTED_REHEARSAL_APK="syncthing-android-v${EXPECTED_VERSION_NAME}-rehearsal-vc${REHEARSAL_VERSION_CODE}-arm64-v8a.apk"
+          HEAD_SHA="$(git rev-parse HEAD)"
+
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -v "${TMP_RELEASE_TEST}:/work" \
+            st-android-builder:ci \
+            bash -euo pipefail -c '
+              keytool -genkeypair \
+                -keystore /work/ci-throwaway-release.p12 \
+                -storetype PKCS12 \
+                -alias ci-release \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 2 \
+                -storepass ci-throwaway-signing-pass \
+                -keypass ci-throwaway-signing-pass \
+                -dname "CN=CI Throwaway Release Test, O=Test, C=US"
+              keytool -exportcert \
+                -keystore /work/ci-throwaway-release.p12 \
+                -storetype PKCS12 \
+                -alias ci-release \
+                -storepass ci-throwaway-signing-pass \
+                | sha256sum | awk "{print \$1}" > /work/release-cert-sha256.txt
+            '
+
+          echo "0000000000000000000000000000000000000000000000000000000000000000" > "$TEST_WRONG_FP_FILE"
+
+          verify_archived_badging() {
+            local apk_dir="$1"
+            local apk_name="$2"
+            local want_vcode="$3"
+            local badging
+            badging="$(docker run --rm \
+              -u "$(id -u):$(id -g)" \
+              -v "${apk_dir}:/archive:ro" \
+              -e "APK_NAME=${apk_name}" \
+              st-android-builder:ci \
+              bash -euo pipefail -c '"${ANDROID_HOME}/build-tools/34.0.0/aapt2" dump badging "/archive/${APK_NAME}"')"
+            grep -Fq "package: name='io.github.codexgw.syncthingandroid' versionCode='${want_vcode}' versionName='${EXPECTED_VERSION_NAME}'" <<< "$badging"
+            echo "PASS: Independent aapt2 check confirmed ${apk_name} -> versionName=${EXPECTED_VERSION_NAME} versionCode=${want_vcode}"
+          }
+
+          echo "[7a] release.sh must fail when signing env vars are missing"
+          expect_fail_containing \
+            "Required signing environment variable SYNCTHING_RELEASE_STORE_FILE is unset or blank" -- \
+            ./scripts/release.sh \
+              --image st-android-builder:ci \
+              --cache-dir "$RUNNER_TEMP/st-builder-cache" \
+              --fingerprint-file "$TEST_FP_FILE" \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          echo "[7b] release.sh must fail when fingerprint file is missing"
+          expect_fail_containing \
+            "Expected signing certificate fingerprint file is missing or unreadable" -- \
+            env SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+                SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+                SIGNING_PASSWORD="$TEST_PASS" \
+            ./scripts/release.sh \
+              --image st-android-builder:ci \
+              --cache-dir "$RUNNER_TEMP/st-builder-cache" \
+              --fingerprint-file "${TMP_RELEASE_TEST}/does-not-exist.txt" \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          echo "[7c] release.sh must fail when fingerprint file mismatches keystore certificate"
+          expect_fail_containing \
+            "APK signer certificate SHA-256 mismatch!" -- \
+            env SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+                SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+                SIGNING_PASSWORD="$TEST_PASS" \
+            ./scripts/release.sh \
+              --image st-android-builder:ci \
+              --cache-dir "$RUNNER_TEMP/st-builder-cache" \
+              --fingerprint-file "$TEST_WRONG_FP_FILE" \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          echo "[7d] release.sh must succeed with matching throwaway keystore and fingerprint"
+          SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+          SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+          SIGNING_PASSWORD="$TEST_PASS" \
+          ./scripts/release.sh \
+            --image st-android-builder:ci \
+            --cache-dir "$RUNNER_TEMP/st-builder-cache" \
+            --fingerprint-file "$TEST_FP_FILE" \
+            --archive-dir "$TEST_ARCHIVE_DIR"
+
+          test -f "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}"
+          test -f "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256"
+          test -f "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info"
+          grep -Fxq "mode=release" "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info"
+          grep -Fxq "wrapper_commit=${HEAD_SHA}" "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info"
+          (cd "$TEST_ARCHIVE_DIR" && sha256sum -c "${EXPECTED_RELEASE_APK}.sha256")
+          verify_archived_badging "$TEST_ARCHIVE_DIR" "$EXPECTED_RELEASE_APK" "$BASE_VERSION_CODE"
+
+          echo "[7e-0] release.sh must reject an --archive-dir overlapping app/build/outputs/release (inside repo)"
+          expect_fail_containing \
+            "resides inside the git repository" -- \
+            env SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+                SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+                SIGNING_PASSWORD="$TEST_PASS" \
+            ./scripts/release.sh \
+              --image st-android-builder:ci \
+              --cache-dir "$RUNNER_TEMP/st-builder-cache" \
+              --fingerprint-file "$TEST_FP_FILE" \
+              --archive-dir "app/build/outputs/release"
+
+          echo "[7e] release.sh must refuse to overwrite an existing archived release APK (including when staging files are hard-linked to the archive)"
+          # Create conflict archive on the same filesystem as $PWD (outside repo) so ln creates genuine hard links
+          TEMP_HARDLINK_ARCHIVE_DIR="$(mktemp -d "${PWD%/*}/ci-conflict-archive.XXXXXX")"
+          printf 'existing-archived-release-apk-placeholder\n' > "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}"
+          (cd "$TEMP_HARDLINK_ARCHIVE_DIR" && sha256sum "$EXPECTED_RELEASE_APK" > "${EXPECTED_RELEASE_APK}.sha256")
+          cp "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info" "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info"
+          mkdir -p "app/build/outputs/release"
+          ln -f "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}" "app/build/outputs/release/${EXPECTED_RELEASE_APK}"
+          ln -f "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256" "app/build/outputs/release/${EXPECTED_RELEASE_APK}.sha256"
+          ln -f "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info" "app/build/outputs/release/${EXPECTED_RELEASE_APK}.build-info"
+          BEFORE_HL_APK_SHA="$(sha256sum "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}" | awk '{print $1}')"
+          BEFORE_HL_SHA_SHA="$(sha256sum "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256" | awk '{print $1}')"
+          BEFORE_HL_INFO_SHA="$(sha256sum "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info" | awk '{print $1}')"
+          expect_fail_containing \
+            "Refusing to overwrite existing archived release APK" -- \
+            env SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+                SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+                SIGNING_PASSWORD="$TEST_PASS" \
+            ./scripts/release.sh \
+              --image st-android-builder:ci \
+              --cache-dir "$RUNNER_TEMP/st-builder-cache" \
+              --fingerprint-file "$TEST_FP_FILE" \
+              --archive-dir "$TEMP_HARDLINK_ARCHIVE_DIR"
+          test "$BEFORE_HL_APK_SHA" = "$(sha256sum "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}" | awk '{print $1}')"
+          test "$BEFORE_HL_SHA_SHA" = "$(sha256sum "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256" | awk '{print $1}')"
+          test "$BEFORE_HL_INFO_SHA" = "$(sha256sum "${TEMP_HARDLINK_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info" | awk '{print $1}')"
+          echo "PASS: All 3 archived files remained byte-for-byte intact despite hard-linked staging files"
+          rm -rf "$TEMP_HARDLINK_ARCHIVE_DIR"
+          TEMP_HARDLINK_ARCHIVE_DIR=""
+
+          echo "[7f] release.sh --rehearsal must succeed with versionCode ${REHEARSAL_VERSION_CODE}"
+          SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+          SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+          SIGNING_PASSWORD="$TEST_PASS" \
+          ./scripts/release.sh \
+            --rehearsal \
+            --image st-android-builder:ci \
+            --cache-dir "$RUNNER_TEMP/st-builder-cache" \
+            --fingerprint-file "$TEST_FP_FILE" \
+            --archive-dir "$TEST_ARCHIVE_DIR"
+
+          test -f "${TEST_ARCHIVE_DIR}/rehearsal/${EXPECTED_REHEARSAL_APK}"
+          test -f "${TEST_ARCHIVE_DIR}/rehearsal/${EXPECTED_REHEARSAL_APK}.sha256"
+          test -f "${TEST_ARCHIVE_DIR}/rehearsal/${EXPECTED_REHEARSAL_APK}.build-info"
+          grep -Fxq "mode=rehearsal" "${TEST_ARCHIVE_DIR}/rehearsal/${EXPECTED_REHEARSAL_APK}.build-info"
+          (cd "${TEST_ARCHIVE_DIR}/rehearsal" && sha256sum -c "${EXPECTED_REHEARSAL_APK}.sha256")
+          verify_archived_badging "${TEST_ARCHIVE_DIR}/rehearsal" "$EXPECTED_REHEARSAL_APK" "$REHEARSAL_VERSION_CODE"
+
+          echo "[7g] release.sh --rehearsal --publish must fail"
+          expect_fail_containing \
+            "Refusing --rehearsal combined with --publish" -- \
+            env SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+                SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+                SIGNING_PASSWORD="$TEST_PASS" \
+            ./scripts/release.sh \
+              --rehearsal \
+              --publish \
+              --image st-android-builder:ci \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          echo "[7h] release.sh --publish --fingerprint-file must fail"
+          expect_fail_containing \
+            "Refusing --fingerprint-file combined with --publish" -- \
+            ./scripts/release.sh \
+              --publish \
+              --fingerprint-file "$TEST_FP_FILE" \
+              --image st-android-builder:ci \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          echo "[7i] Controlled-remote --publish verification (origin URL, GH_REPO, missing remote tag, wrapper_commit, .sha256 bytes, gh args)"
+          PUB_REPO="${TMP_RELEASE_TEST}/pub-repo"
+          CONTROLLED_BARE="${TMP_RELEASE_TEST}/controlled-origin.git"
+          PUB_ARCHIVE_DIR="${TMP_RELEASE_TEST}/pub-archive"
+          STUB_BIN="${TMP_RELEASE_TEST}/stub-bin"
+          GH_CALL_LOG="${TMP_RELEASE_TEST}/gh-call.log"
+          CANDIDATE_TAG="v${EXPECTED_VERSION_NAME}"
+
+          git init --bare "$CONTROLLED_BARE"
+          git init "$PUB_REPO"
+          git -C "$PUB_REPO" remote add origin "$PWD"
+          git -C "$PUB_REPO" fetch --no-tags origin "$HEAD_SHA"
+          git -C "$PUB_REPO" checkout --detach FETCH_HEAD
+          PUB_SUB="${PUB_REPO}/syncthing/src/github.com/syncthing/syncthing"
+          rm -rf "$PUB_SUB"
+          mkdir -p "$PUB_SUB"
+          git init "$PUB_SUB"
+          git -C "$PUB_SUB" remote add origin "${PWD}/syncthing/src/github.com/syncthing/syncthing"
+          git -C "$PUB_SUB" fetch --no-tags --depth=1 origin "refs/tags/v${CORE_VERSION}:refs/tags/v${CORE_VERSION}"
+          git -C "$PUB_SUB" checkout --detach "refs/tags/v${CORE_VERSION}"
+
+          # Commit the throwaway certificate fingerprint in the isolated clone (distinct wrapper HEAD)
+          cp "$TEST_FP_FILE" "${PUB_REPO}/.github/release-cert-sha256.txt"
+          git -C "$PUB_REPO" config user.name "CI Test"
+          git -C "$PUB_REPO" config user.email "ci-test@example.invalid"
+          git -C "$PUB_REPO" add .github/release-cert-sha256.txt
+          git -C "$PUB_REPO" commit -m "test: add throwaway release fingerprint"
+          git -C "$PUB_REPO" tag -a "$CANDIDATE_TAG" -m "$CANDIDATE_TAG"
+          PUB_HEAD_SHA="$(git -C "$PUB_REPO" rev-parse HEAD)"
+
+          # [7i-1] Non-github.com origin URL (with synthetic credential) must fail closed without echoing secret
+          SYNTHETIC_SECRET="ci-synthetic-secret-token-987654"
+          git -C "$PUB_REPO" remote set-url origin "https://user:${SYNTHETIC_SECRET}@mirror.example.invalid/example-ci/syncthing-android.git"
+          set +e
+          CRED_OUT="$("${PUB_REPO}/scripts/release.sh" \
+            --publish \
+            --tag "$CANDIDATE_TAG" \
+            --image st-android-builder:ci \
+            --archive-dir "$TEST_ARCHIVE_DIR" 2>&1)"
+          CRED_RC=$?
+          set -e
+          if [ "$CRED_RC" -eq 0 ] || ! grep -Fq "does not identify a github.com repository" <<< "$CRED_OUT"; then
+            echo "FAIL: Credential-bearing non-GitHub origin was not rejected cleanly (rc=${CRED_RC})" >&2
+            exit 1
+          fi
+          if grep -Fq "$SYNTHETIC_SECRET" <<< "$CRED_OUT"; then
+            echo "FAIL: Rejected origin URL leaked embedded credential to stderr" >&2
+            exit 1
+          fi
+          echo "PASS (expected failure matched without leaking credential): does not identify a github.com repository"
+
+          # Point origin to controlled github.com SSH URL routed locally via GIT_SSH_COMMAND
+          FAKE_SSH="${TMP_RELEASE_TEST}/fake-ssh.sh"
+          cat > "$FAKE_SSH" <<'SSH_STUB'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cmd="${!#}"
+          case "$cmd" in
+            git-upload-pack*) exec git-upload-pack "$CONTROLLED_BARE" ;;
+            git-receive-pack*) exec git-receive-pack "$CONTROLLED_BARE" ;;
+            *) echo "Unexpected fake-ssh command: $*" >&2; exit 1 ;;
+          esac
+          SSH_STUB
+          chmod +x "$FAKE_SSH"
+          git -C "$PUB_REPO" remote set-url origin "git@github.com:example-ci/syncthing-android.git"
+
+          # [7i-2] Conflicting GH_REPO, conflicting GH_HOST, and ambiguous multi-push origin must fail closed
+          expect_fail_containing \
+            "Environment variable GH_REPO" \
+            "disagrees with verified origin repository" -- \
+            env GH_REPO="other-org/wrong-repo" \
+            "${PUB_REPO}/scripts/release.sh" \
+              --publish \
+              --tag "$CANDIDATE_TAG" \
+              --image st-android-builder:ci \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          expect_fail_containing \
+            "Environment variable GH_HOST" \
+            "is not github.com" -- \
+            env GH_HOST="ghe.example.invalid" \
+            "${PUB_REPO}/scripts/release.sh" \
+              --publish \
+              --tag "$CANDIDATE_TAG" \
+              --image st-android-builder:ci \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          # Configure a matching first push URL AND a conflicting second push URL so rejection requires --push --all
+          git -C "$PUB_REPO" remote set-url --add --push origin "git@github.com:example-ci/syncthing-android.git"
+          git -C "$PUB_REPO" remote set-url --add --push origin "git@github.com:other-org/wrong-repo.git"
+          expect_fail_containing \
+            "conflicting fetch/push repository destinations" -- \
+            "${PUB_REPO}/scripts/release.sh" \
+              --publish \
+              --tag "$CANDIDATE_TAG" \
+              --image st-android-builder:ci \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+          git -C "$PUB_REPO" config --unset-all remote.origin.pushurl
+
+          # Configure a matching first push URL AND a whitespace-only second push URL so blank entries are never dropped
+          git -C "$PUB_REPO" remote set-url --add --push origin "git@github.com:example-ci/syncthing-android.git"
+          git -C "$PUB_REPO" remote set-url --add --push origin "   "
+          expect_fail_containing \
+            "push URL #2 does not identify a github.com repository" -- \
+            "${PUB_REPO}/scripts/release.sh" \
+              --publish \
+              --tag "$CANDIDATE_TAG" \
+              --image st-android-builder:ci \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+          git -C "$PUB_REPO" config --unset-all remote.origin.pushurl
+
+          # Staging directory symlinked to external archive must be rejected before writing
+          mkdir -p "${PUB_REPO}/app/build/outputs"
+          ln -s "$TEST_ARCHIVE_DIR" "${PUB_REPO}/app/build/outputs/release"
+          expect_fail_containing \
+            "resolves outside the git repository" -- \
+            env SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+                SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+                SIGNING_PASSWORD="$TEST_PASS" \
+            "${PUB_REPO}/scripts/release.sh" \
+              --image st-android-builder:ci \
+              --fingerprint-file "$TEST_FP_FILE" \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+          rm -rf "${PUB_REPO}/app/build"
+
+          # [7i-3] Unpushed tag on controlled origin must always fail closed
+          expect_fail_containing \
+            "does not exist on remote 'origin'" -- \
+            env CONTROLLED_BARE="$CONTROLLED_BARE" GIT_SSH_COMMAND="$FAKE_SSH" \
+            "${PUB_REPO}/scripts/release.sh" \
+              --publish \
+              --tag "$CANDIDATE_TAG" \
+              --image st-android-builder:ci \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          # Push branch and tag to controlled bare remote
+          CONTROLLED_BARE="$CONTROLLED_BARE" GIT_SSH_COMMAND="$FAKE_SSH" \
+            git -C "$PUB_REPO" push origin HEAD:refs/heads/main "refs/tags/${CANDIDATE_TAG}"
+
+          # [7i-4] Archived APK from earlier wrapper commit must fail provenance check
+          expect_fail_containing \
+            "mismatch for 'wrapper_commit'" -- \
+            env CONTROLLED_BARE="$CONTROLLED_BARE" GIT_SSH_COMMAND="$FAKE_SSH" \
+            "${PUB_REPO}/scripts/release.sh" \
+              --publish \
+              --tag "$CANDIDATE_TAG" \
+              --image st-android-builder:ci \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+
+          # Prepare isolated archive copy with matching wrapper_commit for checksum + stub-gh tests
+          mkdir -p "$PUB_ARCHIVE_DIR"
+          cp "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}" "${PUB_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}"
+          cp "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256" "${PUB_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256"
+          sed "s/^wrapper_commit=.*/wrapper_commit=${PUB_HEAD_SHA}/" \
+            "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info" \
+            > "${PUB_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.build-info"
+
+          # [7i-5] Checksum file with trailing blank lines must fail exact byte-for-byte validation
+          printf '\n\n' >> "${PUB_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256"
+          expect_fail_containing \
+            "failed exact byte-for-byte format validation" -- \
+            env CONTROLLED_BARE="$CONTROLLED_BARE" GIT_SSH_COMMAND="$FAKE_SSH" \
+            "${PUB_REPO}/scripts/release.sh" \
+              --publish \
+              --tag "$CANDIDATE_TAG" \
+              --image st-android-builder:ci \
+              --archive-dir "$PUB_ARCHIVE_DIR"
+
+          # Restore exact single-line checksum and verify stubbed --publish unsets inherited GH_REPO/GH_HOST
+          # and passes explicit --repo github.com/<owner>/<repo> and --verify-tag
+          cp "${TEST_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256" "${PUB_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256"
+          mkdir -p "$STUB_BIN"
+          cat > "${STUB_BIN}/gh" <<'STUB'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [ -n "${GH_REPO+x}" ]; then
+            echo "FAIL: GH_REPO should have been unset before invoking gh" >&2
+            exit 1
+          fi
+          if [ -n "${GH_HOST+x}" ]; then
+            echo "FAIL: GH_HOST should have been unset before invoking gh" >&2
+            exit 1
+          fi
+          printf '%s\n' "$@" > "$GH_CALL_LOG"
+          STUB
+          chmod +x "${STUB_BIN}/gh"
+
+          PATH="${STUB_BIN}:${PATH}" GH_CALL_LOG="$GH_CALL_LOG" \
+          GH_REPO="example-ci/syncthing-android" GH_HOST="github.com" \
+          CONTROLLED_BARE="$CONTROLLED_BARE" GIT_SSH_COMMAND="$FAKE_SSH" \
+          "${PUB_REPO}/scripts/release.sh" \
+            --publish \
+            --tag "$CANDIDATE_TAG" \
+            --image st-android-builder:ci \
+            --archive-dir "$PUB_ARCHIVE_DIR"
+
+          grep -Fxq "release" "$GH_CALL_LOG"
+          grep -Fxq "create" "$GH_CALL_LOG"
+          grep -Fxq "$CANDIDATE_TAG" "$GH_CALL_LOG"
+          grep -Fxq "${PUB_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}" "$GH_CALL_LOG"
+          grep -Fxq "${PUB_ARCHIVE_DIR}/${EXPECTED_RELEASE_APK}.sha256" "$GH_CALL_LOG"
+          grep -Fxq -- "--repo" "$GH_CALL_LOG"
+          grep -Fxq "github.com/example-ci/syncthing-android" "$GH_CALL_LOG"
+          grep -Fxq -- "--verify-tag" "$GH_CALL_LOG"
+          if grep -Fq ".build-info" "$GH_CALL_LOG"; then
+            echo "FAIL: .build-info should not be uploaded as a GitHub Release asset" >&2
+            exit 1
+          fi
+          echo "PASS: Controlled-remote --publish verified exact gh arguments, unset GH_REPO/GH_HOST, and assets"
+
+          echo "[7j] release.sh must fail closed when invoked from a linked git worktree"
+          TEMP_WORKTREE_DIR="${TMP_RELEASE_TEST}/linked-wt"
+          git worktree add --detach "$TEMP_WORKTREE_DIR" HEAD
+          expect_fail_containing \
+            "Linked git worktree or external .git pointer detected" -- \
+            "${TEMP_WORKTREE_DIR}/scripts/release.sh" \
+              --image st-android-builder:ci \
+              --fingerprint-file "$TEST_FP_FILE" \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+          git worktree remove --force "$TEMP_WORKTREE_DIR"
+          TEMP_WORKTREE_DIR=""
+
+          echo "[7k] release.sh cleanliness check must catch untracked files even with status.showUntrackedFiles=no"
+          TEMP_UNTRACKED_FILE="${PWD}/ci_untracked_sentinel.tmp"
+          printf 'untracked\n' > "$TEMP_UNTRACKED_FILE"
+          git config --local status.showUntrackedFiles no
+          expect_fail_containing \
+            "Git working tree is not clean" \
+            "ci_untracked_sentinel.tmp" -- \
+            env SYNCTHING_RELEASE_STORE_FILE="$TEST_KEYSTORE" \
+                SYNCTHING_RELEASE_KEY_ALIAS="$TEST_ALIAS" \
+                SIGNING_PASSWORD="$TEST_PASS" \
+            ./scripts/release.sh \
+              --image st-android-builder:ci \
+              --fingerprint-file "$TEST_FP_FILE" \
+              --archive-dir "$TEST_ARCHIVE_DIR"
+          rm -f "$TEMP_UNTRACKED_FILE"
+          TEMP_UNTRACKED_FILE=""
+          if [ "$ORIG_SHOW_UNTRACKED_SET" = true ]; then
+            git config --local status.showUntrackedFiles "$ORIG_SHOW_UNTRACKED_VAL"
+          else
+            git config --local --unset status.showUntrackedFiles 2>/dev/null || true
+          fi
+
+          echo "[7l] Verify git working tree remains clean"
+          FINAL_STATUS="$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
+          if [ -n "$FINAL_STATUS" ]; then
+            echo "FAIL: git working tree is dirty after release.sh self-test:" >&2
+            printf '%s\n' "$FINAL_STATUS" >&2
+            exit 1
+          fi
 
       - name: Upload build reports
         if: always()
