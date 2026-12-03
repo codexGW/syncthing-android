@@ -1,7 +1,7 @@
 FROM eclipse-temurin:11-jdk-jammy@sha256:fa06af5287b6a06f90151cc8f1cedd3572616bba9ce73c0adc9f0591f4a9dba8
 
-ENV GO_VERSION=1.22.7
-ARG GO_SHA256=fc5d49b7a5035f1f1b265c17aa86e9819e6dc9af8260ad61430ee7fbe27881bb
+ENV GO_VERSION=1.27.4
+ARG GO_SHA256=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
 
 # https://developer.android.com/studio/index.html#command-tools
 ARG ANDROID_SDK_FILENAME=commandlinetools-linux-9123335_latest.zip

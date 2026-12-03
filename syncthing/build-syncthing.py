@@ -52,6 +52,8 @@ ABI_ALIASES = {
 
 DEFAULT_ABIS = 'arm64'
 PAGE_SIZE_LDFLAG = '-extldflags=-Wl,-z,max-page-size=16384'
+CHECKLINKNAME_LDFLAG = '-checklinkname=0'
+REQUIRED_EXTRA_LDFLAGS = (PAGE_SIZE_LDFLAG, CHECKLINKNAME_LDFLAG)
 
 
 def fail(message, *args, **kwargs):
@@ -177,11 +179,11 @@ def clean_stale_jni_libs(jni_libs_dir, selected_targets):
 
 def build_extra_ldflags(existing_flags):
     existing = (existing_flags or '').strip()
-    if not existing:
-        return PAGE_SIZE_LDFLAG
-    if PAGE_SIZE_LDFLAG in existing.split():
-        return existing
-    return existing + ' ' + PAGE_SIZE_LDFLAG
+    tokens = existing.split() if existing else []
+    for flag in REQUIRED_EXTRA_LDFLAGS:
+        if flag not in tokens:
+            tokens.append(flag)
+    return ' '.join(tokens)
 
 
 def main():

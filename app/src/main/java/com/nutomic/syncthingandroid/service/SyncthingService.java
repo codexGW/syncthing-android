@@ -23,6 +23,7 @@ import java.lang.ref.WeakReference;
 import java.net.URL;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.inject.Inject;
@@ -143,6 +144,7 @@ public class SyncthingService extends Service {
      */
     private State mCurrentState = State.DISABLED;
     private AtomicReference<RunConditionCheckResult> mCurrentCheckResult = new AtomicReference<>(RunConditionCheckResult.SHOULD_RUN);
+    private final AtomicBoolean mResetDeltaIdxsOnNextStart = new AtomicBoolean(false);
 
     private ConfigXml mConfig;
     private @Nullable PollWebGuiAvailableTask mPollWebGuiAvailableTask = null;
@@ -254,7 +256,7 @@ public class SyncthingService extends Service {
             });
         } else if (ACTION_RESET_DELTAS.equals(intent.getAction())) {
             shutdown(State.INIT, () -> {
-                new SyncthingRunnable(this, SyncthingRunnable.Command.resetdeltas).run();
+                mResetDeltaIdxsOnNextStart.set(true);
                 launchStartupTask();
             });
         } else if (ACTION_REFRESH_NETWORK_INFO.equals(intent.getAction())) {
@@ -328,6 +330,7 @@ public class SyncthingService extends Service {
         synchronized(mStateLock) {
             if (mCurrentState != State.INIT) {
                 Log.e(TAG, "launchStartupTask: Wrong state " + mCurrentState + " detected. Cancelling.");
+                mResetDeltaIdxsOnNextStart.set(false);
                 return;
             }
         }
@@ -335,6 +338,7 @@ public class SyncthingService extends Service {
         // Safety check: Log warning if a previously launched startup task did not finish properly.
         if (startupTaskIsRunning()) {
             Log.w(TAG, "launchStartupTask: StartupTask is still running. Skipped starting it twice.");
+            mResetDeltaIdxsOnNextStart.set(false);
             return;
         }
         onServiceStateChange(State.STARTING);
@@ -368,6 +372,7 @@ public class SyncthingService extends Service {
                  syncthingService.mConfig = new ConfigXml(syncthingService);
                  syncthingService.mConfig.updateIfNeeded();
              } catch (ConfigXml.OpenConfigException e) {
+                 syncthingService.mResetDeltaIdxsOnNextStart.set(false);
                  syncthingService.mNotificationHandler.showCrashedNotification(R.string.config_create_failed, true);
                  synchronized (syncthingService.mStateLock) {
                      syncthingService.onServiceStateChange(State.ERROR);
@@ -375,6 +380,14 @@ public class SyncthingService extends Service {
                  cancel(true);
              }
              return null;
+         }
+
+         @Override
+         protected void onCancelled() {
+             SyncthingService syncthingService = refSyncthingService.get();
+             if (syncthingService != null) {
+                 syncthingService.mResetDeltaIdxsOnNextStart.set(false);
+             }
          }
 
          @Override
@@ -398,11 +411,12 @@ public class SyncthingService extends Service {
          }
 
          // Start the syncthing binary.
+         boolean resetDeltaIdxs = mResetDeltaIdxsOnNextStart.getAndSet(false);
          if (mSyncthingRunnable != null || mSyncthingRunnableThread != null) {
              Log.e(TAG, "onStartupTaskCompleteListener: Syncthing binary lifecycle violated");
              return;
          }
-         mSyncthingRunnable = new SyncthingRunnable(this, SyncthingRunnable.Command.main);
+         mSyncthingRunnable = new SyncthingRunnable(this, SyncthingRunnable.Command.main, resetDeltaIdxs);
          mSyncthingRunnableThread = new Thread(mSyncthingRunnable);
          mSyncthingRunnableThread.start();
 
@@ -575,6 +589,7 @@ public class SyncthingService extends Service {
             } catch (Exception e) { }
             mStartupTask = null;
         }
+        mResetDeltaIdxsOnNextStart.set(false);
         if (!shutdownConfirmed) {
             synchronized(mStateLock) {
                 onServiceStateChange(State.ERROR);

@@ -232,6 +232,36 @@ public class RestApi {
     }
 
     /**
+     * Parses the Syncthing v2 {@code /rest/system/loglevels} response and returns the package
+     * names under {@code "packages"}, or {@code null} if the payload is missing or malformed.
+     */
+    static Set<String> parseLogLevelPackages(String jsonResult) {
+        if (jsonResult == null || jsonResult.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(jsonResult);
+            if (parsed == null || !parsed.isJsonObject()) {
+                return null;
+            }
+            JsonElement packagesElement = parsed.getAsJsonObject().get("packages");
+            if (packagesElement == null || !packagesElement.isJsonObject()) {
+                return null;
+            }
+            JsonObject jsonPackages = packagesElement.getAsJsonObject();
+            Set<String> packages = new HashSet<>();
+            for (String packageName : jsonPackages.keySet()) {
+                if (packageName != null && !packageName.isEmpty()) {
+                    packages.add(packageName);
+                }
+            }
+            return packages;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
      * Queries debug facilities available from the currently running syncthing binary
      * if the syncthing binary version changed. First launch of the binary is also
      * considered as a version change.
@@ -241,26 +271,18 @@ public class RestApi {
         final String PREF_LAST_BINARY_VERSION = "lastBinaryVersion";
         if (!mVersion.equals(PreferenceManager.getDefaultSharedPreferences(mContext).getString(PREF_LAST_BINARY_VERSION, ""))) {
             // First binary launch or binary upgraded case.
-            new GetRequest(mContext, mUrl, GetRequest.URI_DEBUG, mApiKey, null, result -> {
-                try {
-                    Set<String> facilitiesToStore = new HashSet<String>();
-                    JsonObject json = new JsonParser().parse(result).getAsJsonObject();
-                    JsonObject jsonFacilities = json.getAsJsonObject("facilities");
-                    for (String facilityName : jsonFacilities.keySet()) {
-                        facilitiesToStore.add(facilityName);
-                    }
-                    PreferenceManager.getDefaultSharedPreferences(mContext).edit()
-                        .putStringSet(Constants.PREF_DEBUG_FACILITIES_AVAILABLE, facilitiesToStore)
-                        .apply();
-
-                    // Store current binary version so we will only store this information again
-                    // after a binary update.
-                    PreferenceManager.getDefaultSharedPreferences(mContext).edit()
-                        .putString(PREF_LAST_BINARY_VERSION, mVersion)
-                        .apply();
-                } catch (Exception e) {
-                    Log.w(TAG, "updateDebugFacilitiesCache: Failed to get debug facilities. result=" + result);
+            new GetRequest(mContext, mUrl, GetRequest.URI_LOGLEVELS, mApiKey, null, result -> {
+                Set<String> facilitiesToStore = parseLogLevelPackages(result);
+                if (facilitiesToStore == null) {
+                    Log.w(TAG, "updateDebugFacilitiesCache: Failed to parse log level packages. result=" + result);
+                    return;
                 }
+                // Store available packages and current binary version together so we only
+                // refresh after a binary update once a valid payload has been parsed.
+                PreferenceManager.getDefaultSharedPreferences(mContext).edit()
+                    .putStringSet(Constants.PREF_DEBUG_FACILITIES_AVAILABLE, facilitiesToStore)
+                    .putString(PREF_LAST_BINARY_VERSION, mVersion)
+                    .apply();
             });
         }
     }

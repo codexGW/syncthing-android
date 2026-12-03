@@ -8,17 +8,20 @@ import android.util.Log;
 
 import com.android.volley.Request;
 import com.android.volley.VolleyError;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 
 import java.net.ConnectException;
 import java.net.URL;
 import java.util.Collections;
 
 /**
- * Polls to load the web interface, until it is available.
+ * Polls Syncthing's unauthenticated health endpoint until it reports {@code {"status":"OK"}}.
  */
 public class PollWebGuiAvailableTask extends ApiRequest {
 
     private static final String TAG = "PollWebGuiAvailableTask";
+    public static final String URI_HEALTH = "/rest/noauth/health";
     /**
      * Interval in ms, at which connections to the web gui are performed on first start
      * to find out if it's online.
@@ -38,16 +41,43 @@ public class PollWebGuiAvailableTask extends ApiRequest {
 
     public PollWebGuiAvailableTask(Context context, URL url, String apiKey,
                                    OnSuccessListener listener) {
-        super(context, url, "", apiKey);
+        super(context, url, URI_HEALTH, apiKey);
         Log.i(TAG, "Starting to poll for web gui availability");
         mListener = listener;
         performRequest();
+    }
+
+    /**
+     * Returns true only when the response body is a JSON object with string {@code "status": "OK"}.
+     * Plain-text 200 responses (such as Syncthing v2's database migration listener), HTML, or
+     * malformed payloads return false so readiness polling continues.
+     */
+    static boolean isHealthResponseOk(String responseBody) {
+        if (responseBody == null || responseBody.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(responseBody);
+            if (parsed == null || !parsed.isJsonObject()) {
+                return false;
+            }
+            JsonElement statusElement = parsed.getAsJsonObject().get("status");
+            if (statusElement == null
+                    || !statusElement.isJsonPrimitive()
+                    || !statusElement.getAsJsonPrimitive().isString()) {
+                return false;
+            }
+            return "OK".equals(statusElement.getAsString());
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public void cancelRequestsAndCallback() {
         synchronized(mListenerLock) {
             mListener = null;
         }
+        mHandler.removeCallbacksAndMessages(null);
     }
 
     private void performRequest() {
@@ -56,6 +86,21 @@ public class PollWebGuiAvailableTask extends ApiRequest {
     }
 
     private void onSuccess(String result) {
+        if (!isHealthResponseOk(result)) {
+            synchronized(mListenerLock) {
+                if (mListener == null) {
+                    Log.v(TAG, "Cancelled callback and outstanding requests");
+                    return;
+                }
+                logIncidence++;
+                if (logIncidence == 1 || logIncidence % 10 == 0) {
+                    Log.v(TAG, "Web GUI health endpoint not ready yet ... (" + logIncidence + ")");
+                }
+                mHandler.postDelayed(this::performRequest, WEB_GUI_POLL_INTERVAL);
+            }
+            return;
+        }
+
         synchronized(mListenerLock) {
             if (mListener != null) {
                 mListener.onSuccess(result);
@@ -71,9 +116,9 @@ public class PollWebGuiAvailableTask extends ApiRequest {
                 Log.v(TAG, "Cancelled callback and outstanding requests");
                 return;
             }
+            mHandler.postDelayed(this::performRequest, WEB_GUI_POLL_INTERVAL);
         }
 
-        mHandler.postDelayed(this::performRequest, WEB_GUI_POLL_INTERVAL);
         Throwable cause = error.getCause();
         if (cause == null || cause.getClass().equals(ConnectException.class)) {
             // Reduce lag caused by massively logging the same line while waiting.

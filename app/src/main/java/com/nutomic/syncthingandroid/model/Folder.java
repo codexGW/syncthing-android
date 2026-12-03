@@ -19,7 +19,7 @@ public class Folder {
     public String path;
     public String type = Constants.FOLDER_TYPE_SEND_RECEIVE;
     public boolean fsWatcherEnabled = true;
-    public int fsWatcherDelayS = 10;
+    public double fsWatcherDelayS = 10;
     private List<Folder.Device> devices = new ArrayList<>();
     public int rescanIntervalS;
     public final boolean ignorePerms = true;

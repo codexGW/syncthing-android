@@ -22,6 +22,7 @@ dependencies {
     implementation("androidx.constraintlayout:constraintlayout:2.0.4")
     implementation("com.google.dagger:dagger:2.49")
     annotationProcessor("com.google.dagger:dagger-compiler:2.49")
+    testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:rules:1.4.0")
     androidTestImplementation("androidx.annotation:annotation:1.2.0")
 }
@@ -77,6 +78,12 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
+    }
+
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
     }
 
     // Otherwise libsyncthing.so doesn't appear where it should in installs
