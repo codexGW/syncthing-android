@@ -1,9 +1,11 @@
 package com.nutomic.syncthingandroid.activities;
 
+import android.content.ComponentName;
 import android.content.Intent;
 import androidx.databinding.DataBindingUtil;
-import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
@@ -14,7 +16,6 @@ import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.databinding.DialogLoadingBinding;
 import com.nutomic.syncthingandroid.model.RunConditionCheckResult;
 import com.nutomic.syncthingandroid.service.SyncthingService;
-import com.nutomic.syncthingandroid.service.SyncthingService.State;
 import com.nutomic.syncthingandroid.util.Util;
 
 import java.util.Collection;
@@ -29,83 +30,133 @@ public abstract class StateDialogActivity extends SyncthingActivity {
 
     private static final long SLOW_LOADING_TIME = TimeUnit.SECONDS.toMillis(30);
 
-    private State mServiceState = State.INIT;
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final SyncthingService.OnServiceStateChangeListener mServiceStateChangeListener =
+            this::onServiceStateChange;
+    private final SyncthingService.OnRunConditionCheckResultListener mRunConditionCheckResultListener =
+            this::onRunConditionCheckResultChange;
+
+    private final StateDialogCoordinator mDialogCoordinator = new StateDialogCoordinator(
+            new StateDialogCoordinator.Host() {
+                @Override
+                public boolean isActivityAvailable() {
+                    return !StateDialogActivity.this.isFinishing()
+                            && !StateDialogActivity.this.isDestroyed();
+                }
+
+                @Override
+                public boolean isDisabledDialogShowing() {
+                    return mDisabledDialog != null && mDisabledDialog.isShowing();
+                }
+
+                @Override
+                public boolean isLoadingDialogShowing() {
+                    return mLoadingDialog != null && mLoadingDialog.isShowing();
+                }
+
+                @Override
+                public void showDisabledDialog() {
+                    StateDialogActivity.this.showDisabledDialog();
+                }
+
+                @Override
+                public void updateDisabledDialogMessage() {
+                    StateDialogActivity.this.updateDisabledDialogMessage();
+                }
+
+                @Override
+                public void dismissDisabledDialog() {
+                    StateDialogActivity.this.dismissDisabledDialog();
+                }
+
+                @Override
+                public void showLoadingDialog() {
+                    StateDialogActivity.this.showLoadingDialog();
+                }
+
+                @Override
+                public void dismissLoadingDialog() {
+                    StateDialogActivity.this.dismissLoadingDialog();
+                }
+            });
+
+    private SyncthingService mRegisteredService;
     private AlertDialog mLoadingDialog;
     private AlertDialog mDisabledDialog;
-    private boolean mIsPaused = true;
+    private Runnable mSlowLoadingRunnable;
 
     @Override
-    protected void onCreate(@Nullable Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        registerOnServiceConnectedListener(() -> {
-                getService().registerOnServiceStateChangeListener(this::onServiceStateChange);
-                getService().registerOnRunConditionCheckResultChange(this::onRunConditionCheckResultChange);
-        });
+    public void onServiceConnected(ComponentName componentName, IBinder iBinder) {
+        super.onServiceConnected(componentName, iBinder);
+        registerServiceListeners(getService());
+    }
+
+    @Override
+    public void onServiceDisconnected(ComponentName componentName) {
+        unregisterServiceListeners();
+        mDialogCoordinator.onServiceDisconnected();
+        super.onServiceDisconnected(componentName);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        mIsPaused = false;
-        switch (mServiceState) {
-            case DISABLED:
-                showDisabledDialog();
-                break;
-            default:
-                break;
-        }
+        mDialogCoordinator.onResume();
     }
 
     @Override
     protected void onPause() {
         super.onPause();
-        mIsPaused = true;
-        dismissDisabledDialog();
-        dismissLoadingDialog();
+        mDialogCoordinator.onPause();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (getService() != null) {
-            getService().unregisterOnServiceStateChangeListener(this::onServiceStateChange);
-            getService().unregisterOnRunConditionCheckResultChange(this::onRunConditionCheckResultChange);
+        unregisterServiceListeners();
+        mDialogCoordinator.onDestroy();
+        mHandler.removeCallbacksAndMessages(null);
+    }
+
+    private void registerServiceListeners(@Nullable SyncthingService service) {
+        if (service == null || this.isFinishing() || this.isDestroyed()) {
+            return;
         }
-        dismissDisabledDialog();
+        if (mRegisteredService == service) {
+            return;
+        }
+        unregisterServiceListeners();
+        mRegisteredService = service;
+        service.registerOnServiceStateChangeListener(mServiceStateChangeListener);
+        service.registerOnRunConditionCheckResultChange(mRunConditionCheckResultListener);
+    }
+
+    private void unregisterServiceListeners() {
+        if (mRegisteredService != null) {
+            mRegisteredService.unregisterOnServiceStateChangeListener(mServiceStateChangeListener);
+            mRegisteredService.unregisterOnRunConditionCheckResultChange(mRunConditionCheckResultListener);
+            mRegisteredService = null;
+        }
     }
 
     private void onServiceStateChange(SyncthingService.State currentState) {
-        mServiceState = currentState;
-        switch (mServiceState) {
-            case INIT: // fallthrough
-            case STARTING:
-                dismissDisabledDialog();
-                showLoadingDialog();
-                break;
-            case ACTIVE:
-                dismissDisabledDialog();
-                dismissLoadingDialog();
-                break;
-            case DISABLED:
-                if (!mIsPaused) {
-                    showDisabledDialog();
-                }
-                break;
-            case ERROR: // fallthrough
-            default:
-                break;
-        }
+        mDialogCoordinator.onServiceStateChange(currentState);
     }
 
     private void onRunConditionCheckResultChange(RunConditionCheckResult result) {
-        if (mDisabledDialog != null && mDisabledDialog.isShowing()) {
-            mDisabledDialog.setMessage(getDisabledDialogMessage());
-        }
+        mDialogCoordinator.onRunConditionCheckResultChange();
     }
 
     private void showDisabledDialog() {
-        if (this.isFinishing() && (mDisabledDialog != null)) {
+        if (this.isFinishing() || this.isDestroyed()) {
             return;
+        }
+        if (mDisabledDialog != null) {
+            if (mDisabledDialog.isShowing()) {
+                updateDisabledDialogMessage();
+                return;
+            }
+            mDisabledDialog = null;
         }
 
         mDisabledDialog = Util.getAlertDialogBuilder(this)
@@ -125,12 +176,20 @@ public abstract class StateDialogActivity extends SyncthingActivity {
                 .show();
     }
 
+    private void updateDisabledDialogMessage() {
+        if (mDisabledDialog != null && mDisabledDialog.isShowing()) {
+            mDisabledDialog.setMessage(getDisabledDialogMessage());
+        }
+    }
+
     @NonNull
     private StringBuilder getDisabledDialogMessage() {
         StringBuilder message = new StringBuilder();
         message.append(this.getResources().getString(R.string.syncthing_disabled_message));
-        Collection<BlockerReason> reasons = getService().getCurrentRunConditionCheckResult().getBlockReasons();
-        if (!reasons.isEmpty()) {
+        SyncthingService service = getService() != null ? getService() : mRegisteredService;
+        RunConditionCheckResult result = service != null ? service.getCurrentRunConditionCheckResult() : null;
+        Collection<BlockerReason> reasons = result != null ? result.getBlockReasons() : null;
+        if (reasons != null && !reasons.isEmpty()) {
             message.append("\n");
             message.append("\n");
             message.append(this.getResources().getString(R.string.syncthing_disabled_reason_heading));
@@ -154,8 +213,15 @@ public abstract class StateDialogActivity extends SyncthingActivity {
      * Shows the loading dialog with the correct text ("creating keys" or "loading").
      */
     private void showLoadingDialog() {
-        if (mIsPaused || mLoadingDialog != null)
+        if (this.isFinishing() || this.isDestroyed()) {
             return;
+        }
+        if (mLoadingDialog != null) {
+            if (mLoadingDialog.isShowing()) {
+                return;
+            }
+            mLoadingDialog = null;
+        }
 
         DialogLoadingBinding binding = DataBindingUtil.inflate(
                 getLayoutInflater(), R.layout.dialog_loading, null, false);
@@ -164,25 +230,37 @@ public abstract class StateDialogActivity extends SyncthingActivity {
                 ? R.string.web_gui_creating_key
                 : R.string.api_loading);
 
-        mLoadingDialog = Util.getAlertDialogBuilder(this)
+        AlertDialog loadingDialog = Util.getAlertDialogBuilder(this)
                 .setCancelable(false)
                 .setView(binding.getRoot())
                 .show();
+        mLoadingDialog = loadingDialog;
 
+        cancelSlowLoadingCallback();
         if (!isGeneratingKeys) {
-            new Handler().postDelayed(() -> {
-                if (this.isFinishing() || mLoadingDialog == null)
+            mSlowLoadingRunnable = () -> {
+                if (this.isFinishing() || this.isDestroyed() || mLoadingDialog != loadingDialog) {
                     return;
+                }
 
                 binding.loadingSlowMessage.setVisibility(View.VISIBLE);
                 binding.viewLogs.setOnClickListener(v ->
                         startActivity(new Intent(this, LogActivity.class)));
-            }, SLOW_LOADING_TIME);
+            };
+            mHandler.postDelayed(mSlowLoadingRunnable, SLOW_LOADING_TIME);
         }
     }
 
     private void dismissLoadingDialog() {
+        cancelSlowLoadingCallback();
         Util.dismissDialogSafe(mLoadingDialog, this);
         mLoadingDialog = null;
+    }
+
+    private void cancelSlowLoadingCallback() {
+        if (mSlowLoadingRunnable != null) {
+            mHandler.removeCallbacks(mSlowLoadingRunnable);
+            mSlowLoadingRunnable = null;
+        }
     }
 }
