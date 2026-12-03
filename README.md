@@ -32,6 +32,12 @@ To track releases automatically with [Obtainium](https://github.com/ImranR98/Obt
 - **App source URL:** `https://github.com/codexGW/syncthing-android`
 - **Filter APKs by Regular Expression:** `arm64-v8a\.apk$`
 
+### Google Play Protect
+
+Depending on your Android version and Play Protect settings, installing the APK may show a **Google Play Protect** dialog titled **"Unsafe app blocked"** saying *"This app was built for an older version of Android and doesn't include the latest privacy protections."*
+
+This appears because the app still targets Android 13 (API 33), inherited from the archived upstream app, not because of a malware detection; see [`MAINTAINING.md`](MAINTAINING.md#2-future-targetsdk--34-considerations) for why `targetSdk` is pinned there. After verifying the APK's checksum and signing certificate, tap **More details** → **Install anyway** to continue (tapping **Got it** cancels the install).
+
 ## Migrating from the Archived Official App
 
 Because this fork uses a distinct package ID (`io.github.codexgw.syncthingandroid`) and signing key, it does not overwrite `com.nutomic.syncthingandroid`. Migrating requires exporting and independently verifying your 5-file Syncthing configuration backup, stopping and disabling the archived app offline, importing into the fork, and verifying folders and Device ID before reconnecting peers.

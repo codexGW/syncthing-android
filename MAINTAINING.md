@@ -173,7 +173,9 @@ Every pull request and push to `main` runs `.github/workflows/build-app.yaml` in
 - **Compressed native packaging:** No duplicate ZIP entries and every `lib/*/*.so` stored compressed (`ZIP_DEFLATED` / `Defl*`), consistent with `useLegacyPackaging = true`.
 - **Informational `zipalign -c -P 16 -v 4`:** Logged for visibility only and never fails the check (compressed `.so` entries under `useLegacyPackaging = true` are extracted at install time rather than memory-mapped directly from the APK).
 - **Fail-closed release signing & `scripts/release.sh` self-test:** Verifies `check-version.bash`, bare `assembleDebug` without signing env, fail-closed rejections of unsigned/partial/conflicting release invocations, and an end-to-end `scripts/release.sh` run (normal + `--rehearsal` + negative guards) using a throwaway PKCS12 keystore outside the workspace.
-- **Honest 16 KB page-size runtime claim:** Passing static 16 KB `PT_LOAD` checks in CI is necessary but **not** sufficient to claim verified 16 KB runtime compatibility. Only claim verified 16 KB runtime support after running the device checklist on an actual 16 KB page-size device or emulator confirmed via `adb shell getconf PAGE_SIZE` returning `16384`.
+- **Honest 16 KB page-size runtime claim:** Passing static 16 KB `PT_LOAD` checks in CI is necessary but **not** sufficient to claim verified 16 KB runtime compatibility. Only claim full verified 16 KB runtime support for the shipped `arm64-v8a` release after running the device checklist on an actual 16 KB page-size device confirmed via `adb shell getconf PAGE_SIZE` returning `16384`.
+  - **Recorded partial check (2026-12-03, app `2.1.7.2` debug, `x86_64`):** On an Android 17 16 KB emulator image (`google_apis_ps16k`, `getconf PAGE_SIZE` = `16384`, running natively without page-size compatibility mode), the `x86_64` debug build starts and runs: clean install, first start, service reaching `ACTIVE`, a single `libsyncthing.so` process staying alive through a 3-minute soak, Web GUI responding over localhost HTTPS, **Exit** stopping the daemon cleanly, no Android 16 KB compatibility warning dialog, and no linker, page-alignment, `SIGSEGV`, or `SIGBUS` errors in `logcat`.
+  - **Still unverified on 16 KB:** The shipped `arm64-v8a` binary, any real 16 KB hardware, the release-signed APK, peer file transfer, overnight idle, reboot auto-start, run conditions and network toggles, debug facilities / delta reset, config preservation, and export/import. Until those are tested, do not claim more than that the `x86_64` debug build starts and runs on a 16 KB Android 17 emulator.
 
 ### Test-Install Isolation Rules
 
@@ -190,17 +192,45 @@ Because Android tracks a single APK, `versionCode`, and signer per package ID ac
   3. Take a fresh, off-device-verified 5-file config export from the production install.
   4. Update the production install in place (`adb install -r --user <production-id> <signed-release.apk>` or via Obtainium).
 
+### Emulator Testing
+
+Use an Android emulator for quick smoke checks, UI/lifecycle regression tests, and initial 16 KB page-size startup checks without touching a production phone.
+
+- **Build and verify an `x86_64` debug APK:** The default build produces `arm64-v8a` only. From a standalone clone using the pinned Docker image ([`docker/README.md`](docker/README.md)), override `SYNCTHING_ABIS=x86_64` to build and verify a debug APK (`scripts/verify-apk.sh` validates the `x86_64` ELF headers and 16 KB `PT_LOAD` alignment):
+
+  ```bash
+  docker run --rm -u "$(id -u):$(id -g)" \
+    -e SYNCTHING_ABIS=x86_64 \
+    -v "$PWD:/mnt" -w /mnt st-android-builder \
+    ./gradlew --no-daemon buildNative assembleDebug
+
+  docker run --rm -u "$(id -u):$(id -g)" \
+    -v "$PWD:/mnt" -w /mnt st-android-builder \
+    ./scripts/verify-apk.sh \
+      app/build/outputs/apk/debug/app-debug.apk \
+      io.github.codexgw.syncthingandroid.debug \
+      "Syncthing (Debug)" \
+      x86_64
+  ```
+
+- **System images:** Android 17 Google APIs `x86_64` system images — a standard 4 KB image and a 16 KB page-size image (`google_apis_ps16k`) — work with a Pixel 7 AVD profile, including headless runs. Confirm the active page size with `adb -s <serial> shell getconf PAGE_SIZE` (`4096` vs. `16384`).
+- **`adb` cautions when a physical phone is attached:** Always pass an explicit `-s <serial>` to every `adb` command so installs or shell actions never hit the wrong target, and do not mix `adb` binaries of different versions on the same host (a version mismatch restarts the shared `adb` server and drops all active device sessions).
+- **Limits of emulator testing:**
+  - **No Play Protect check:** Stock **Google APIs** images (without Google Play Store) do not trigger Play Protect — on the Android 17 image `verifier_verify_adb_installs` is `0` and `com.android.vending` is only a stub — so an emulator install pass says nothing about Play Protect behavior on real devices.
+  - **Not the shipped ABI:** Emulator runs test `x86_64` binaries rather than the shipped `arm64-v8a` release binary.
+  - **No peers by default:** Emulators have no configured Syncthing peers out of the box and do not replace physical-device testing for peer transfers, OEM background/Doze behavior, or final release sign-off.
+
 ### 13-Item Device Verification Checklist
 
 Run this checklist before cutover, after major Android OS updates, and whenever Syncthing core or wrapper runtime code changes significantly:
 
-1. **Install & no default Camera share:** Clean install completes cleanly and does not automatically create or share a default Camera folder.
+1. **Install & no default Camera share:** Clean install completes cleanly and does not automatically create or share a default Camera folder. On real devices with Play Protect enabled (observed on a Pixel on Android 17 because `targetSdk` is 33), `adb install` may block on an on-device **Google Play Protect** prompt (**"Unsafe app blocked"**) until answered: choose **More details** → **Install anyway** on the device to proceed. Tapping **Got it** or leaving the dialog unanswered cancels the install (`adb install` eventually fails with `INSTALL_FAILED_VERIFICATION_FAILURE` — after roughly 11 minutes in testing). Do **not** disable Play Protect or the Android package verifier on a production device.
 2. **Version & single process:** App UI and Web GUI report the expected app version and Syncthing core v2.x version, and exactly one `libsyncthing.so` process is running for the app's UID.
 3. **Web GUI over localhost TLS:** Opening the Web GUI connects cleanly over HTTPS to localhost without certificate or authentication errors.
 4. **End-to-end file transfer (`sha256sum`):** Sync test files in both directions with a peer and verify byte-for-byte integrity via `sha256sum`.
 5. **Background / overnight idle stability:** With battery optimization exempted, leave the app running overnight; confirm the foreground notification remains intact, the daemon stays alive, and changes sync promptly on wake.
 6. **Reboot auto-start:** With **Start on boot** enabled, reboot the device and verify the daemon starts automatically and resumes syncing.
-7. **Run conditions:** Toggle configured run conditions (Wi-Fi, mobile data, charging/power source, battery saver, airplane mode) and confirm Syncthing pauses and resumes cleanly without leaving stale processes.
+7. **Run conditions & disabled-dialog recreation:** Toggle configured run conditions (Wi-Fi, mobile data, charging/power source, battery saver, airplane mode) and confirm Syncthing pauses and resumes cleanly without leaving stale processes. Include a regression check for the disabled-state dialog: with **Run on Wi-Fi** enabled, turn Wi-Fi off so the service enters `DISABLED` and shows the **"Syncthing is disabled"** dialog, then force an activity recreation while still disabled (rotate the screen or switch dark/light theme — Home, Recents, Settings-and-back, and screen off/on do not reproduce the issue). Confirm exactly one dialog is shown throughout, no orphaned dialog remains once Wi-Fi returns and the service is `ACTIVE` again, and no `WindowLeaked` lines appear in `logcat`.
 8. **Network reconnect & LAN discovery:** Toggle Wi-Fi off/on and switch networks; confirm local (LAN) peer discovery and reconnection recover without manual restart.
 9. **Debug facilities, delta reset & fractional watcher delay:** Toggle an `STTRACE` debug facility, verify logs reflect it, test **Reset database / deltas**, and verify a fractional `fsWatcherDelayS` (e.g. `1.5`) saves and reloads without truncation.
 10. **Config preservation spot-check:** Edit a folder, device, and global setting in the Android UI, then inspect `config.xml` (or Web GUI Advanced Configuration) to confirm v2-specific and wrapper-unmanaged fields remain intact.
