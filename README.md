@@ -1,19 +1,9 @@
-# Discontinued
+# Unofficial Fork
 
-This app is discontinued. The last release on Github and F-Droid will happen
-with the December 2024 Syncthing version. Interactions (issues, PRs) are limited
-now, and the entire repo will be archived after the last release. Thus all
-contributions are preserved for any future (re)use. The forum is still open for
-discussions and questions. I would kindly ask you to refrain from trying to
-challenge the decision or asking "why-type" questions - I wont engage with them.
+This repository is an unofficial maintenance fork of the archived [`syncthing/syncthing-android`](https://github.com/syncthing/syncthing-android) wrapper, built on upstream [Syncthing](https://github.com/syncthing/syncthing) and the work of all upstream contributors. It is not affiliated with or endorsed by the Syncthing project.
 
-The reason is a combination of Google making Play publishing something between
-hard and impossible and no active maintenance. The app saw no significant
-development for a long time and without Play releases I do no longer see enough
-benefit and/or have enough motivation to keep up the ongoing maintenance an app
-requires even without doing much, if any, changes.
-
-Thanks a lot to everyone who ever contributed to this app!
+- **Package ID:** `io.github.codexgw.syncthingandroid` (`io.github.codexgw.syncthingandroid.debug` for debug builds), allowing side-by-side installation alongside the archived official app (`com.nutomic.syncthingandroid`) without package, intent, process, or backup directory collisions.
+- **Native ABIs:** Native builds default to `arm64-v8a` (`SYNCTHING_ABIS=arm64`). Override `SYNCTHING_ABIS` (comma- or whitespace-separated, e.g. `arm64,armeabi-v7a,x86,x86_64`) to build additional targets.
 
 # syncthing-android
 

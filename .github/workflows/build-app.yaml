@@ -43,43 +43,29 @@ jobs:
             -u "$(id -u):$(id -g)" \
             -e BUILD_USER \
             -e BUILD_HOST \
+            -e SYNCTHING_ABIS \
             -v "$PWD:/mnt" \
             -w /mnt \
             st-android-builder:ci \
             ./gradlew --no-daemon buildNative lintDebug testDebugUnitTest assembleDebug assembleRelease
 
-      - name: Inspect packaged native ELF binaries (informational baseline)
+      - name: Verify packaged APKs (ELF, ABI, manifest, and packaging gate)
         run: |
           docker run --rm \
             -u "$(id -u):$(id -g)" \
+            -e SYNCTHING_ABIS \
             -v "$PWD:/mnt" \
             -w /mnt \
             st-android-builder:ci \
             bash -euo pipefail -c '
-              shopt -s nullglob
-              READELF="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-              for apk in \
+              ./scripts/verify-apk.sh \
                 app/build/outputs/apk/debug/app-debug.apk \
-                app/build/outputs/apk/release/app-release-unsigned.apk; do
-                echo "=== APK: $apk ==="
-                tmpdir=$(mktemp -d)
-                unzip -q -o "$apk" "lib/*/libsyncthing.so" -d "$tmpdir"
-                sos=("$tmpdir"/lib/*/libsyncthing.so)
-                if [ ${#sos[@]} -eq 0 ]; then
-                  echo "ERROR: no lib/*/libsyncthing.so found in $apk" >&2
-                  exit 1
-                fi
-                for so in "${sos[@]}"; do
-                  abi=$(basename "$(dirname "$so")")
-                  echo "--- ABI: $abi ---"
-                  "$READELF" -W -h -l "$so" | grep -E "Type:|Machine:|Offset[[:space:]]+VirtAddr|LOAD"
-                  echo "Go build info:"
-                  go version -m "$so" | head -n 6
-                  echo "Syncthing version strings:"
-                  strings "$so" | grep -E "^v1\.28\.1($|[^0-9])" | head -n 5 || true
-                done
-                rm -rf "$tmpdir"
-              done
+                io.github.codexgw.syncthingandroid.debug \
+                "Syncthing (Debug)"
+              ./scripts/verify-apk.sh \
+                app/build/outputs/apk/release/app-release-unsigned.apk \
+                io.github.codexgw.syncthingandroid \
+                "Syncthing"
             '
 
       - name: Upload debug APK
