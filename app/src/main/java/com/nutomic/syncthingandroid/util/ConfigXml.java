@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.os.Build;
 import android.util.Log;
 
+import com.nutomic.syncthingandroid.service.ConfigBackupManager;
 import com.nutomic.syncthingandroid.service.Constants;
 import com.nutomic.syncthingandroid.service.SyncthingRunnable;
 
@@ -54,6 +55,11 @@ public class ConfigXml {
 
     public ConfigXml(Context context) throws OpenConfigException {
         mContext = context;
+        if (ConfigBackupManager.recoverInterruptedImport(mContext.getFilesDir())
+                == ConfigBackupManager.RecoveryResult.FAILED) {
+            Log.e(TAG, "Interrupted config import recovery failed; blocking startup");
+            throw new OpenConfigException();
+        }
         mConfigFile = Constants.getConfigFile(mContext);
         boolean isFirstStart = !mConfigFile.exists();
         if (isFirstStart) {

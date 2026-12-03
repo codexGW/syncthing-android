@@ -9,6 +9,12 @@ public class Config {
     public Gui gui;
     public Options options;
     public List<RemoteIgnoredDevice> remoteIgnoredDevices;
+    public Defaults defaults;
+
+    public static class Defaults {
+        public Folder folder;
+        public Device device;
+    }
 
     public class Gui {
         public boolean enabled;

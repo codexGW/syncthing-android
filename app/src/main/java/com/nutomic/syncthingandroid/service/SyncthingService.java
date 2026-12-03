@@ -11,7 +11,6 @@ import android.util.Log;
 
 import androidx.annotation.Nullable;
 
-import com.google.common.io.Files;
 import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.SyncthingApp;
 import com.nutomic.syncthingandroid.http.PollWebGuiAvailableTask;
@@ -19,8 +18,6 @@ import com.nutomic.syncthingandroid.model.RunConditionCheckResult;
 import com.nutomic.syncthingandroid.util.ConfigXml;
 import com.nutomic.syncthingandroid.util.PermissionUtil;
 
-import java.io.File;
-import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.net.URL;
 import java.util.HashSet;
@@ -492,6 +489,10 @@ public class SyncthingService extends Service {
                     return null;
                 }
                 try {
+                    ConfigBackupManager.recoverInterruptedImportIfNeeded(syncthingService.getFilesDir());
+                    if (isCancelled()) {
+                        return null;
+                    }
                     ConfigXml config = new ConfigXml(syncthingService);
                     if (isCancelled()) {
                         return null;
@@ -802,6 +803,13 @@ public class SyncthingService extends Service {
      * Sets {@link #mCurrentState} to newState, and calls onKilledListener once Syncthing is killed.
      */
     private void shutdown(State newState, SyncthingRunnable.OnSyncthingKilled onKilledListener) {
+        shutdown(newState, onKilledListener, null);
+    }
+
+    private void shutdown(
+            State newState,
+            SyncthingRunnable.OnSyncthingKilled onKilledListener,
+            @Nullable Runnable onShutdownFailed) {
         Log.i(TAG, "Shutting down background service");
         mLifecycle.invalidateCurrentGeneration();
         mLifecycle.clearPendingPostWorkerAction();
@@ -882,15 +890,23 @@ public class SyncthingService extends Service {
             synchronized(mStateLock) {
                 onServiceStateChange(State.ERROR);
             }
+            if (onShutdownFailed != null) {
+                onShutdownFailed.run();
+            }
             return;
         }
         if (mDestroyed || mDestroyScheduled) {
             mLifecycle.clearPendingPostWorkerAction();
+            if (onShutdownFailed != null) {
+                onShutdownFailed.run();
+            }
             return;
         }
         if (mLifecycle.runOrDeferAfterWorkerExit(() -> {
             if (!mDestroyed && !mDestroyScheduled) {
                 onKilledListener.onKilled();
+            } else if (onShutdownFailed != null) {
+                onShutdownFailed.run();
             }
         })) {
             onKilledListener.onKilled();
@@ -997,58 +1013,69 @@ public class SyncthingService extends Service {
         return mNotificationHandler;
     }
 
-    /**
-     * Exports the local config and keys to {@link Constants#EXPORT_PATH}.
-     */
-    public void exportConfig() {
-        Constants.EXPORT_PATH.mkdirs();
-        try {
-            Files.copy(Constants.getConfigFile(this),
-                    new File(Constants.EXPORT_PATH, Constants.CONFIG_FILE));
-            Files.copy(Constants.getPrivateKeyFile(this),
-                    new File(Constants.EXPORT_PATH, Constants.PRIVATE_KEY_FILE));
-            Files.copy(Constants.getPublicKeyFile(this),
-                    new File(Constants.EXPORT_PATH, Constants.PUBLIC_KEY_FILE));
-            Files.copy(Constants.getHttpsCertFile(this),
-                    new File(Constants.EXPORT_PATH, Constants.HTTPS_CERT_FILE));
-            Files.copy(Constants.getHttpsKeyFile(this),
-                    new File(Constants.EXPORT_PATH, Constants.HTTPS_KEY_FILE));
-        } catch (IOException e) {
-            Log.w(TAG, "Failed to export config", e);
-        }
+    public interface OnConfigImportListener {
+        void onImportComplete(boolean success);
     }
 
     /**
-     * Imports config and keys from {@link Constants#EXPORT_PATH}.
+     * Exports all 5 local config and key files to {@link Constants#EXPORT_PATH} via a validated
+     * staging copy and atomic swap.
      *
-     * @return True if the import was successful, false otherwise (eg if files aren't found).
+     * @return True if export completed and verified cleanly, false otherwise.
      */
-    public boolean importConfig() {
-        File config = new File(Constants.EXPORT_PATH, Constants.CONFIG_FILE);
-        File privateKey = new File(Constants.EXPORT_PATH, Constants.PRIVATE_KEY_FILE);
-        File publicKey = new File(Constants.EXPORT_PATH, Constants.PUBLIC_KEY_FILE);
-        File httpsCert = new File(Constants.EXPORT_PATH, Constants.HTTPS_CERT_FILE);
-        File httpsKey = new File(Constants.EXPORT_PATH, Constants.HTTPS_KEY_FILE);
-        if (!config.exists() || !privateKey.exists() || !publicKey.exists())
-            return false;
+    public boolean exportConfig() {
+        boolean exported = ConfigBackupManager.exportConfig(getFilesDir(), Constants.EXPORT_PATH);
+        if (!exported) {
+            Log.w(TAG, "Failed to export config");
+        }
+        return exported;
+    }
+
+    /**
+     * Validates all 5 backup files in {@link Constants#EXPORT_PATH}, confirms the Syncthing core
+     * is stopped, atomically commits the replacement files (preserving or resetting the index
+     * strictly according to device certificate identity), and delivers the real outcome on the
+     * main thread.
+     */
+    public void importConfig(@Nullable OnConfigImportListener listener) {
+        if (ConfigBackupManager.recoverInterruptedExport(Constants.EXPORT_PATH)
+                == ConfigBackupManager.RecoveryResult.FAILED) {
+            Log.e(TAG, "Refusing to import config because an interrupted export could not be recovered");
+            deliverImportResult(listener, false);
+            return;
+        }
+        if (!ConfigBackupManager.isValidBackupSet(Constants.EXPORT_PATH)) {
+            deliverImportResult(listener, false);
+            return;
+        }
         shutdown(State.INIT, () -> {
-            try {
-                Files.copy(config, Constants.getConfigFile(this));
-                Files.copy(privateKey, Constants.getPrivateKeyFile(this));
-                Files.copy(publicKey, Constants.getPublicKeyFile(this));
-            } catch (IOException e) {
-                Log.w(TAG, "Failed to import config", e);
-            }
-            if (httpsCert.exists() && httpsKey.exists()) {
-                try {
-                    Files.copy(httpsCert, Constants.getHttpsCertFile(this));
-                    Files.copy(httpsKey, Constants.getHttpsKeyFile(this));
-                } catch (IOException e) {
-                    Log.w(TAG, "Failed to import HTTPS config files", e);
+            boolean committed = ConfigBackupManager.importConfig(getFilesDir(), Constants.EXPORT_PATH);
+            if (committed) {
+                launchStartupTask();
+            } else {
+                Log.w(TAG, "Failed to import config; leaving Syncthing stopped");
+                if (!mDestroyed && !mDestroyScheduled) {
+                    boolean unrecovered = ConfigBackupManager.hasUnrecoveredImport(getFilesDir());
+                    synchronized (mStateLock) {
+                        onServiceStateChange(unrecovered ? State.ERROR : State.DISABLED);
+                    }
                 }
             }
-            launchStartupTask();
+            deliverImportResult(listener, committed);
+        }, () -> {
+            Log.e(TAG, "Refusing to import config because Syncthing shutdown was not confirmed");
+            deliverImportResult(listener, false);
         });
-        return true;
+    }
+
+    private void deliverImportResult(@Nullable OnConfigImportListener listener, boolean success) {
+        if (listener == null) {
+            return;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener.onImportComplete(success);
+        } else {
+            mMainHandler.post(() -> listener.onImportComplete(success));
+        }
     }
 }

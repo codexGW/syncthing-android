@@ -520,7 +520,7 @@ public class RestApiInitCoordinatorTest {
         assertEquals(5, Folder.Versioning.parseSimpleKeep(" 10 "));
         assertEquals(0, Folder.Versioning.parseTrashcanCleanoutDays(" 7 "));
         assertEquals(31536000L, Folder.Versioning.parseStaggeredMaxAgeSeconds("\u0660"));
-        assertEquals(5, Folder.Versioning.parseSimpleKeep("\u0665"));
+        assertEquals(5, Folder.Versioning.parseSimpleKeep("\u0667"));
         assertEquals(0, Folder.Versioning.parseTrashcanCleanoutDays("\u0667"));
     }
 

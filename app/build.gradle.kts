@@ -102,3 +102,9 @@ project.afterEvaluate {
         }
     }
 }
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    System.getProperty("SYNCTHING_LIVE_CORE_BIN")?.let {
+        systemProperty("SYNCTHING_LIVE_CORE_BIN", it)
+    }
+}

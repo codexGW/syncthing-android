@@ -31,6 +31,7 @@ import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.databinding.ActivityDeviceBinding;
 import com.nutomic.syncthingandroid.model.Connections;
 import com.nutomic.syncthingandroid.model.Device;
+import com.nutomic.syncthingandroid.service.RestApi;
 import com.nutomic.syncthingandroid.service.SyncthingService;
 import com.nutomic.syncthingandroid.util.Compression;
 import com.nutomic.syncthingandroid.util.TextWatcherAdapter;
@@ -63,6 +64,7 @@ public class DeviceActivity extends SyncthingActivity implements View.OnClickLis
     private static final List<String> DYNAMIC_ADDRESS = Collections.singletonList("dynamic");
 
     private Device mDevice;
+    private Device mBaselineDevice;
 
     private ActivityDeviceBinding binding;
 
@@ -253,7 +255,7 @@ public class DeviceActivity extends SyncthingActivity implements View.OnClickLis
             return;
         }
 
-        if (!mIsCreateMode) {
+        if (!mIsCreateMode && (mDevice == null || !mDeviceNeedsToUpdate)) {
             List<Device> devices = getApi().getDevices(false);
             mDevice = null;
             for (Device device : devices) {
@@ -267,6 +269,8 @@ public class DeviceActivity extends SyncthingActivity implements View.OnClickLis
                 finish();
                 return;
             }
+            Gson gson = new Gson();
+            mBaselineDevice = gson.fromJson(gson.toJson(mDevice), Device.class);
         }
 
         getApi().getConnections(this::onReceiveConnections);
@@ -348,7 +352,11 @@ public class DeviceActivity extends SyncthingActivity implements View.OnClickLis
         return Util.getAlertDialogBuilder(this)
                 .setMessage(R.string.remove_device_confirm)
                 .setPositiveButton(android.R.string.yes, (dialogInterface, i) -> {
-                    getApi().removeDevice(mDevice.deviceID);
+                    RestApi api = getApi();
+                    if (api != null) {
+                        api.removeDevice(mDevice.deviceID);
+                    }
+                    mDeviceNeedsToUpdate = false;
                     finish();
                 })
                 .setNegativeButton(android.R.string.no, null)
@@ -399,7 +407,11 @@ public class DeviceActivity extends SyncthingActivity implements View.OnClickLis
      */
     private void updateDevice() {
         if (!mIsCreateMode && mDeviceNeedsToUpdate && mDevice != null) {
-            getApi().editDevice(mDevice);
+            RestApi api = getApi();
+            if (api != null) {
+                api.editDevice(mBaselineDevice, mDevice);
+                mDeviceNeedsToUpdate = false;
+            }
         }
     }
 
