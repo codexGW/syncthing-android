@@ -1,91 +1,80 @@
-# Unofficial Fork
-
-This repository is an unofficial maintenance fork of the archived [`syncthing/syncthing-android`](https://github.com/syncthing/syncthing-android) wrapper, built on upstream [Syncthing](https://github.com/syncthing/syncthing) and the work of all upstream contributors. It is not affiliated with or endorsed by the Syncthing project.
-
-- **Package ID:** `io.github.codexgw.syncthingandroid` (`io.github.codexgw.syncthingandroid.debug` for debug builds), allowing side-by-side installation alongside the archived official app (`com.nutomic.syncthingandroid`) without package, intent, process, or backup directory collisions.
-- **Native ABIs:** Native builds default to `arm64-v8a` (`SYNCTHING_ABIS=arm64`). Override `SYNCTHING_ABIS` (comma- or whitespace-separated, e.g. `arm64,armeabi-v7a,x86,x86_64`) to build additional targets.
-
 # syncthing-android
 
-[![License: MPLv2](https://img.shields.io/badge/License-MPLv2-blue.svg)](https://opensource.org/licenses/MPL-2.0)
+[![License: MPLv2](https://img.shields.io/badge/License-MPLv2-blue.svg)](LICENSE)
 
-A wrapper of [Syncthing](https://github.com/syncthing/syncthing) for Android.
+An unofficial maintenance fork of the archived [`syncthing/syncthing-android`](https://github.com/syncthing/syncthing-android) wrapper, updated to bundle [Syncthing](https://github.com/syncthing/syncthing) v2.x for Android.
 
-<img src="app/src/main/play/listings/en-GB/graphics/phone-screenshots/screenshot_phone_1.png" alt="screenshot 1" width="200" /> <img src="app/src/main/play/listings/en-GB/graphics/phone-screenshots/screenshot_phone_2.png" alt="screenshot 2" width="200" /> <img src="app/src/main/play/listings/en-GB/graphics/phone-screenshots/screenshot_phone_3.png" alt="screenshot 3" width="200" />
+> **Notice:** This repository is built on upstream Syncthing and the work of all upstream contributors. It is an independent maintenance fork and is not affiliated with or endorsed by the Syncthing project.
 
-# Translations
+## Package Identity & Target ABI
 
-The project is translated on [Hosted Weblate](https://hosted.weblate.org/projects/syncthing/android/).
+- **Release package ID:** `io.github.codexgw.syncthingandroid` (launcher label: `Syncthing`)
+- **Debug package ID:** `io.github.codexgw.syncthingandroid.debug` (launcher label: `Syncthing (Debug)`)
+- **Side-by-side isolation:** Separate application ID, broadcast actions, and backup directory allow installation alongside the archived official app (`com.nutomic.syncthingandroid`) without package, intent, process, or backup path collisions.
+- **Default ABI:** `arm64-v8a` (`SYNCTHING_ABIS=arm64-v8a`). Override `SYNCTHING_ABIS` (comma- or whitespace-separated, e.g. `arm64-v8a,armeabi-v7a,x86,x86_64`) to build additional targets.
 
-## Dev
+## Installing
 
-Language codes are usually mapped correctly by Weblate itself.  The supported
-set is different between [Google Play][1] and Android apps.  The latter can be
-deduced by what the [Android core framework itself supports][2].  New languages
-need to be added in the repository first, then appear automatically in Weblate.
+### GitHub Releases
 
-[1]: https://support.google.com/googleplay/android-developer/table/4419860
-[2]: https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/res/res/
+Download the signed APK and its `.sha256` checksum from [GitHub Releases](https://github.com/codexGW/syncthing-android/releases), then verify integrity before installing:
 
-# Building
+```bash
+sha256sum -c syncthing-android-v<version>-arm64-v8a.apk.sha256
+```
 
-These dependencies and instructions are necessary for building from the command
-line. If you build using Docker or Android Studio, you don't need to set up and
-follow them separately.
+You can also verify the APK's signing certificate SHA-256 fingerprint against `.github/release-cert-sha256.txt` (once published in the repository) using `apksigner verify --print-certs`.
 
-## Dependencies
+### Obtainium
 
-1. Android SDK and NDK
-    1. Download SDK command line tools from https://developer.android.com/studio#command-line-tools-only.
-    2. Unpack the downloaded archive to an empty folder. This path is going
-       to become your `ANDROID_HOME` folder.
-    3. Inside the unpacked `cmdline-tools` folder, create yet another folder
-       called `latest`, then move everything else inside it, so that the final
-       folder hierarchy looks as follows.
-       ```
-       cmdline-tools/latest/bin
-       cmdline-tools/latest/lib
-       cmdline-tools/latest/source.properties
-       cmdline-tools/latest/NOTICE.txt
-       ```
-    4. Navigate inside `cmdline-tools/latest/bin`, then execute
-       ```
-       ./sdkmanager "platform-tools" "build-tools;<version>" "platforms;android-<version>" "extras;android;m2repository" "ndk;<version>"
-       ```
-       The required tools and NDK will be downloaded automatically.
+To track releases automatically with [Obtainium](https://github.com/ImranR98/Obtainium):
 
-        **NOTE:** You should check [Dockerfile](docker/Dockerfile) for the
-        specific version numbers to insert in the command above.
-2. Go (see https://docs.syncthing.net/dev/building#prerequisites for the
-   required version)
-3. Java version 11 (if not present in ``$PATH``, you might need to set
-   ``$JAVA_HOME`` accordingly)
-4. Python version 3
+- **App source URL:** `https://github.com/codexGW/syncthing-android`
+- **Filter APKs by Regular Expression:** `arm64-v8a\.apk$`
 
-## Build instructions
+## Migrating from the Archived Official App
 
-1. Clone the project with
+Because this fork uses a distinct package ID (`io.github.codexgw.syncthingandroid`) and signing key, it does not overwrite `com.nutomic.syncthingandroid`. Migrating requires exporting and independently verifying your 5-file Syncthing configuration backup, stopping and disabling the archived app offline, importing into the fork, and verifying folders and Device ID before reconnecting peers.
+
+Follow the complete phased migration and rollback runbook in [`MAINTAINING.md`](MAINTAINING.md#5-migration-from-the-archived-official-app-and-rollback).
+
+## Building with Docker
+
+The repository includes a pinned Docker build environment ([`docker/Dockerfile`](docker/Dockerfile)) used by both local builds and GitHub Actions CI. See [`docker/README.md`](docker/README.md) for full details and cache-mount options.
+
+1. Clone the repository and initialize the Syncthing submodule:
+
+   ```bash
+   git clone --recursive https://github.com/codexGW/syncthing-android.git
+   cd syncthing-android
    ```
-   git clone https://github.com/syncthing/syncthing-android.git --recursive
-   ```
-   Alternatively, if already present on the disk, run
-   ```
-   git submodule init && git submodule update
-   ```
-   in the project folder.
-2. Make sure that the `ANDROID_HOME` environment variable is set to the path
-   containing the Android SDK (see [Dependecies](#dependencies)).
-3. Navigate inside `syncthing-android`, then build the APK file with
-   ```
-   ./gradlew buildNative
-   ./gradlew assembleDebug
-   ```
-4. Once completed, `app-debug.apk` will be present inside `app/build/outputs/apk/debug`.
 
-**NOTE:** On Windows, you must use the Command Prompt (and not PowerShell) to
-compile. When doing so, in the commands replace all forward slashes `/` with
-backslashes `\`.
+2. Build the toolchain image:
 
-# License
+   ```bash
+   docker build -t st-android-builder -f docker/Dockerfile docker
+   ```
 
-The project is licensed under the [MPLv2](LICENSE).
+3. Build, lint, and test (debug + unsigned release inspection APK):
+
+   ```bash
+   docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/mnt" -w /mnt st-android-builder \
+     ./gradlew --no-daemon -PallowUnsignedRelease=true \
+     buildNative lintDebug testDebugUnitTest assembleDebug assembleRelease
+   ```
+
+   Bare `./gradlew assembleRelease` fails closed unless release signing environment variables are provided. Pass `-PallowUnsignedRelease=true` only for unsigned local inspection or CI builds.
+
+4. Build and verify a locally signed release APK:
+
+   ```bash
+   ./scripts/release.sh
+   ```
+
+   `scripts/release.sh` mounts a local keystore read-only inside Docker, signs and verifies the APK against `.github/release-cert-sha256.txt`, runs `scripts/verify-apk.sh`, and archives the signed APK and `.sha256` file.
+
+For toolchain invariants, signing setup, device testing, migration, and ongoing maintenance procedures, see [`MAINTAINING.md`](MAINTAINING.md).
+
+## License
+
+This project is licensed under the [Mozilla Public License 2.0 (MPLv2)](LICENSE).
