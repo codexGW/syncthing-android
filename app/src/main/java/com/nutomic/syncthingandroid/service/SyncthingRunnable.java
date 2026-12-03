@@ -1101,7 +1101,11 @@ public class SyncthingRunnable implements Runnable {
 
         if (!Shell.SU.available()) {
             Log.e(TAG, "Root mode is required for shutdown cleanup but su is unavailable");
-            if (managed != null && isProcessAlive(managed)) {
+            if (!mUseRoot) {
+                // Preserve graceful SIGINT shutdown for this instance's non-root managed daemon,
+                // while still returning false because root orphan cleanup remains unverified.
+                killProcessesNonRoot(managed, targetBin, targetBinCanon, targetHome, targetHomeCanon);
+            } else if (managed != null && isProcessAlive(managed)) {
                 destroyManagedProcess(managed, true);
             }
             return false;
