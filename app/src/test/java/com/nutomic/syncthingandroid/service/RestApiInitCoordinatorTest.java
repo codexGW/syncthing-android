@@ -511,7 +511,17 @@ public class RestApiInitCoordinatorTest {
                 listener.lastConfig.folders.get(2).versioning.params.get("cleanoutDays")));
         assertEquals(42, Folder.Versioning.parseSimpleKeep("42"));
         assertEquals(86400L, Folder.Versioning.parseStaggeredMaxAgeSeconds("86400"));
+        assertEquals(0L, Folder.Versioning.parseStaggeredMaxAgeSeconds("0"));
         assertEquals(14, Folder.Versioning.parseTrashcanCleanoutDays("14"));
+
+        // Match Go strconv signed ASCII decimal rules: padded whitespace and non-ASCII digits
+        // are rejected by core and must fall back to core defaults.
+        assertEquals(31536000L, Folder.Versioning.parseStaggeredMaxAgeSeconds(" 0 "));
+        assertEquals(5, Folder.Versioning.parseSimpleKeep(" 10 "));
+        assertEquals(0, Folder.Versioning.parseTrashcanCleanoutDays(" 7 "));
+        assertEquals(31536000L, Folder.Versioning.parseStaggeredMaxAgeSeconds("\u0660"));
+        assertEquals(5, Folder.Versioning.parseSimpleKeep("\u0665"));
+        assertEquals(0, Folder.Versioning.parseTrashcanCleanoutDays("\u0667"));
     }
 
     @Test
