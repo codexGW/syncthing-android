@@ -14,7 +14,7 @@ public class PollWebGuiAvailableTaskTest {
     }
 
     @Test
-    public void isHealthResponseOk_acceptsOnlyJsonStatusOk() {
+    public void isHealthResponseOk_acceptsOnlyStrictJsonStatusOk() {
         assertTrue(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\"}"));
         assertTrue(PollWebGuiAvailableTask.isHealthResponseOk("  { \"status\" : \"OK\" } \n"));
     }
@@ -24,6 +24,14 @@ public class PollWebGuiAvailableTaskTest {
         assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("*** Database migration in progress ***\n\n"));
         assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("Database migration in progress..."));
         assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("<html><body>Syncthing</body></html>"));
+    }
+
+    @Test
+    public void isHealthResponseOk_rejectsLenientAndTrailingGarbageJson() {
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{status:OK}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{'status':'OK'}"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("{\"status\":\"OK\"} trailing"));
+        assertFalse(PollWebGuiAvailableTask.isHealthResponseOk("/* comment */ {\"status\":\"OK\"}"));
     }
 
     @Test

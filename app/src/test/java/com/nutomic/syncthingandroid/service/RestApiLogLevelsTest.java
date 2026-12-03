@@ -7,10 +7,35 @@ import java.util.HashSet;
 import java.util.Set;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public class RestApiLogLevelsTest {
+
+    private static final class InMemoryLogLevelStore implements RestApi.LogLevelCacheStore {
+        Set<String> packages;
+        String lastBinaryVersion;
+        int saveCount;
+
+        InMemoryLogLevelStore(Set<String> initialPackages, String initialVersion) {
+            this.packages = new HashSet<>(initialPackages);
+            this.lastBinaryVersion = initialVersion;
+        }
+
+        @Override
+        public String getLastBinaryVersion() {
+            return lastBinaryVersion;
+        }
+
+        @Override
+        public void save(Set<String> packages, String binaryVersion) {
+            this.packages = new HashSet<>(packages);
+            this.lastBinaryVersion = binaryVersion;
+            this.saveCount++;
+        }
+    }
 
     @Test
     public void parseLogLevelPackages_extractsPackageNamesFromV2Payload() {
@@ -29,10 +54,18 @@ public class RestApiLogLevelsTest {
     }
 
     @Test
-    public void parseLogLevelPackages_handlesEmptyPackagesObject() {
-        Set<String> packages = RestApi.parseLogLevelPackages("{\"levels\":{},\"packages\":{}}");
-        assertNotNull(packages);
-        assertEquals(0, packages.size());
+    public void parseLogLevelPackages_rejectsEmptyLenientAndInvalidEntries() {
+        assertNull(RestApi.parseLogLevelPackages("{\"levels\":{},\"packages\":{}}"));
+        assertNull(RestApi.parseLogLevelPackages("{packages:{}}"));
+        assertNull(RestApi.parseLogLevelPackages("{packages:{api:desc}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"\":null}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"\":\"empty key\"}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\" api \":\"padded key\"}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":null}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":123}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":{}}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":\"REST API\",\"\":null}}"));
+        assertNull(RestApi.parseLogLevelPackages("{\"packages\":{\"api\":\"REST API\"}} trailing"));
     }
 
     @Test
@@ -51,5 +84,24 @@ public class RestApiLogLevelsTest {
         assertNull(RestApi.parseLogLevelPackages("not json"));
         assertNull(RestApi.parseLogLevelPackages("[]"));
         assertNull(RestApi.parseLogLevelPackages("{invalid"));
+    }
+
+    @Test
+    public void applyLogLevelPackagesIfValid_preservesPreviousCacheAndVersionOnRejection() {
+        Set<String> existing = new HashSet<>(Arrays.asList("api", "model"));
+        InMemoryLogLevelStore store = new InMemoryLogLevelStore(existing, "v2.1.6");
+
+        assertFalse(RestApi.applyLogLevelPackagesIfValid("{packages:{}}", "v2.1.7", store));
+        assertFalse(RestApi.applyLogLevelPackagesIfValid("{\"packages\":{\"\":null}}", "v2.1.7", store));
+        assertFalse(RestApi.applyLogLevelPackagesIfValid("{\"packages\":{}}", "v2.1.7", store));
+        assertEquals(0, store.saveCount);
+        assertEquals(existing, store.packages);
+        assertEquals("v2.1.6", store.lastBinaryVersion);
+
+        String valid = "{\"packages\":{\"api\":\"REST API\",\"db\":\"Database\"}}";
+        assertTrue(RestApi.applyLogLevelPackagesIfValid(valid, "v2.1.7", store));
+        assertEquals(1, store.saveCount);
+        assertEquals(new HashSet<>(Arrays.asList("api", "db")), store.packages);
+        assertEquals("v2.1.7", store.lastBinaryVersion);
     }
 }

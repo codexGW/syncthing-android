@@ -72,6 +72,14 @@ public class SyncthingRunnable implements Runnable {
 
     private static final RestartRateLimiter sMainRestartLimiter = new RestartRateLimiter();
 
+    static RestartRateLimiter getMainRestartLimiter() {
+        return sMainRestartLimiter;
+    }
+
+    interface OnMainProcessExitListener {
+        void onMainProcessExit(SyncthingRunnable source, int exitCode);
+    }
+
     private final Object mProcessLock = new Object();
     private Process mProcess;
     private boolean mStopRequested;
@@ -80,6 +88,7 @@ public class SyncthingRunnable implements Runnable {
 
     private final Context mContext;
     private final Command mCommandType;
+    private final OnMainProcessExitListener mMainExitListener;
     private final File mSyncthingBinary;
     private String[] mCommand;
     private final File mLogFile;
@@ -236,9 +245,18 @@ public class SyncthingRunnable implements Runnable {
      * @param resetDeltaIdxs If true (only valid for {@link Command#main}), pass --debug-reset-delta-idxs.
      */
     public SyncthingRunnable(Context context, Command command, boolean resetDeltaIdxs) {
+        this(context, command, resetDeltaIdxs, null);
+    }
+
+    SyncthingRunnable(
+            Context context,
+            Command command,
+            boolean resetDeltaIdxs,
+            OnMainProcessExitListener mainExitListener) {
         ((SyncthingApp) context.getApplicationContext()).component().inject(this);
         mContext = context;
         mCommandType = command;
+        mMainExitListener = mainExitListener;
         mSyncthingBinary = Constants.getSyncthingBinary(mContext);
         mLogFile = Constants.getLogFile(mContext);
 
@@ -288,6 +306,8 @@ public class SyncthingRunnable implements Runnable {
         PowerManager.WakeLock wakeLock = useWakeLock()
                 ? pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, mContext.getString(R.string.app_name) + ":" + TAG)
                 : null;
+        boolean notifyMainExit = false;
+        int mainExitCode = 1;
         try {
             if (wakeLock != null)
                 wakeLock.acquire();
@@ -364,33 +384,50 @@ public class SyncthingRunnable implements Runnable {
                 return capturedStdOut;
             }
 
-            switch (classifyExitCode(ret)) {
-                case STOP:
-                    // Syncthing was shut down (via API or SIGKILL), do nothing.
-                    break;
-                case NO_RESTART:
-                    // Syncthing exited with ExitNoRestart (5); do not restart or crash-loop.
-                    Log.w(TAG, "Syncthing requested no restart (exit code " + ret + ")");
-                    break;
-                case RESTART:
-                    // Restart was requested via Rest API call (exit code 3).
-                    if (sMainRestartLimiter.allowRestart(SystemClock.elapsedRealtime())) {
-                        Log.i(TAG, "Restarting syncthing");
-                        mContext.startService(new Intent(mContext, SyncthingService.class)
-                                .setAction(SyncthingService.ACTION_RESTART));
-                    } else {
-                        Log.e(TAG, "Syncthing restart rate limit exceeded; showing crash notification");
-                        mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, false);
-                    }
-                    break;
-                case CRASH:
-                default:
-                    Log.w(TAG, "Syncthing has crashed (exit code " + ret + ")");
-                    mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, false);
-                    break;
+            if (mMainExitListener != null) {
+                notifyMainExit = true;
+                mainExitCode = ret;
+            } else {
+                switch (classifyExitCode(ret)) {
+                    case STOP:
+                        // Syncthing was shut down (via API or SIGKILL), do nothing.
+                        break;
+                    case NO_RESTART:
+                        // Syncthing exited with ExitNoRestart (5); do not restart or crash-loop.
+                        Log.w(TAG, "Syncthing requested no restart (exit code " + ret + ")");
+                        break;
+                    case RESTART:
+                        // Restart was requested via Rest API call (exit code 3).
+                        if (sMainRestartLimiter.allowRestart(SystemClock.elapsedRealtime())) {
+                            Log.i(TAG, "Restarting syncthing");
+                            mContext.startService(new Intent(mContext, SyncthingService.class)
+                                    .setAction(SyncthingService.ACTION_RESTART));
+                        } else {
+                            Log.e(TAG, "Syncthing restart rate limit exceeded; showing crash notification");
+                            mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, true);
+                        }
+                        break;
+                    case CRASH:
+                    default:
+                        Log.w(TAG, "Syncthing has crashed (exit code " + ret + ")");
+                        mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, true);
+                        break;
+                }
             }
         } catch (IOException | InterruptedException e) {
             Log.e(TAG, "Failed to execute syncthing binary or read output", e);
+            boolean wasStopped;
+            synchronized (mProcessLock) {
+                wasStopped = mStopRequested;
+            }
+            if (!wasStopped && mCommandType == Command.main) {
+                if (mMainExitListener != null) {
+                    notifyMainExit = true;
+                    mainExitCode = 1;
+                } else {
+                    mNotificationHandler.showCrashedNotification(R.string.notification_crash_title, true);
+                }
+            }
         } finally {
             synchronized (mProcessLock) {
                 if (mProcess == process) {
@@ -401,6 +438,9 @@ public class SyncthingRunnable implements Runnable {
                 wakeLock.release();
             if (process != null)
                 destroyManagedProcess(process, false);
+        }
+        if (notifyMainExit && mMainExitListener != null) {
+            mMainExitListener.onMainProcessExit(this, mainExitCode);
         }
         return capturedStdOut;
     }

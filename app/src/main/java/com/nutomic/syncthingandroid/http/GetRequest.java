@@ -28,10 +28,16 @@ public class GetRequest extends ApiRequest {
 
     public GetRequest(Context context, URL url, String path, String apiKey,
                       @Nullable Map<String, String> params, OnSuccessListener listener) {
+        this(context, url, path, apiKey, params, listener, null);
+    }
+
+    public GetRequest(Context context, URL url, String path, String apiKey,
+                      @Nullable Map<String, String> params, OnSuccessListener listener,
+                      @Nullable OnErrorListener errorListener) {
         super(context, url, path, apiKey);
         Map<String, String> safeParams = Optional.fromNullable(params).or(Collections.emptyMap());
         Uri uri = buildUri(safeParams);
-        connect(Request.Method.GET, uri, null, listener, null);
+        connect(Request.Method.GET, uri, null, listener, errorListener);
     }
 
 }

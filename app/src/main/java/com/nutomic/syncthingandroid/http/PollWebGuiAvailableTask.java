@@ -1,6 +1,5 @@
 package com.nutomic.syncthingandroid.http;
 
-
 import android.content.Context;
 import android.net.Uri;
 import android.os.Handler;
@@ -9,7 +8,7 @@ import android.util.Log;
 import com.android.volley.Request;
 import com.android.volley.VolleyError;
 import com.google.gson.JsonElement;
-import com.google.gson.JsonParser;
+import com.google.gson.JsonObject;
 
 import java.net.ConnectException;
 import java.net.URL;
@@ -41,40 +40,35 @@ public class PollWebGuiAvailableTask extends ApiRequest {
 
     public PollWebGuiAvailableTask(Context context, URL url, String apiKey,
                                    OnSuccessListener listener) {
-        super(context, url, URI_HEALTH, apiKey);
+        // /rest/noauth/health requires no credential; omit X-API-Key before readiness.
+        super(context, url, URI_HEALTH, null);
         Log.i(TAG, "Starting to poll for web gui availability");
         mListener = listener;
         performRequest();
     }
 
     /**
-     * Returns true only when the response body is a JSON object with string {@code "status": "OK"}.
-     * Plain-text 200 responses (such as Syncthing v2's database migration listener), HTML, or
-     * malformed payloads return false so readiness polling continues.
+     * Returns true only when the response body is a strict, complete JSON object with
+     * string {@code "status": "OK"}. Plain-text 200 responses (such as Syncthing v2's
+     * database migration listener), HTML, lenient/unquoted JSON, or trailing garbage
+     * return false so readiness polling continues.
      */
     static boolean isHealthResponseOk(String responseBody) {
-        if (responseBody == null || responseBody.trim().isEmpty()) {
+        JsonObject obj = StrictJson.parseObject(responseBody);
+        if (obj == null) {
             return false;
         }
-        try {
-            JsonElement parsed = JsonParser.parseString(responseBody);
-            if (parsed == null || !parsed.isJsonObject()) {
-                return false;
-            }
-            JsonElement statusElement = parsed.getAsJsonObject().get("status");
-            if (statusElement == null
-                    || !statusElement.isJsonPrimitive()
-                    || !statusElement.getAsJsonPrimitive().isString()) {
-                return false;
-            }
-            return "OK".equals(statusElement.getAsString());
-        } catch (Exception e) {
+        JsonElement statusElement = obj.get("status");
+        if (statusElement == null
+                || !statusElement.isJsonPrimitive()
+                || !statusElement.getAsJsonPrimitive().isString()) {
             return false;
         }
+        return "OK".equals(statusElement.getAsString());
     }
 
     public void cancelRequestsAndCallback() {
-        synchronized(mListenerLock) {
+        synchronized (mListenerLock) {
             mListener = null;
         }
         mHandler.removeCallbacksAndMessages(null);
@@ -87,7 +81,7 @@ public class PollWebGuiAvailableTask extends ApiRequest {
 
     private void onSuccess(String result) {
         if (!isHealthResponseOk(result)) {
-            synchronized(mListenerLock) {
+            synchronized (mListenerLock) {
                 if (mListener == null) {
                     Log.v(TAG, "Cancelled callback and outstanding requests");
                     return;
@@ -101,9 +95,11 @@ public class PollWebGuiAvailableTask extends ApiRequest {
             return;
         }
 
-        synchronized(mListenerLock) {
+        synchronized (mListenerLock) {
             if (mListener != null) {
-                mListener.onSuccess(result);
+                OnSuccessListener listener = mListener;
+                mListener = null;
+                listener.onSuccess(result);
             } else {
                 Log.v(TAG, "Cancelled callback and outstanding requests");
             }
@@ -111,7 +107,7 @@ public class PollWebGuiAvailableTask extends ApiRequest {
     }
 
     private void onError(VolleyError error) {
-        synchronized(mListenerLock) {
+        synchronized (mListenerLock) {
             if (mListener == null) {
                 Log.v(TAG, "Cancelled callback and outstanding requests");
                 return;

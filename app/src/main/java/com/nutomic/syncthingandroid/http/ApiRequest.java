@@ -27,6 +27,7 @@ import java.net.URL;
 import java.security.KeyManagementException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.util.Collections;
 import java.util.Map;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -106,6 +107,9 @@ public abstract class ApiRequest {
         }) {
             @Override
             public Map<String, String> getHeaders() throws AuthFailureError {
+                if (mApiKey == null || mApiKey.isEmpty()) {
+                    return Collections.emptyMap();
+                }
                 return ImmutableMap.of(HEADER_API_KEY, mApiKey);
             }
 
@@ -139,6 +143,9 @@ public abstract class ApiRequest {
         }) {
             @Override
             public Map<String, String> getHeaders() throws AuthFailureError {
+                if (mApiKey == null || mApiKey.isEmpty()) {
+                    return Collections.emptyMap();
+                }
                 return ImmutableMap.of(HEADER_API_KEY, mApiKey);
             }
         };

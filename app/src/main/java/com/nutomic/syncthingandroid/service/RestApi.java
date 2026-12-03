@@ -2,6 +2,9 @@ package com.nutomic.syncthingandroid.service;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
 import android.preference.PreferenceManager;
 import android.util.Log;
 
@@ -21,6 +24,7 @@ import com.nutomic.syncthingandroid.activities.ShareActivity;
 import com.nutomic.syncthingandroid.http.GetRequest;
 import com.nutomic.syncthingandroid.http.PostRequest;
 import com.nutomic.syncthingandroid.http.PostConfigRequest;
+import com.nutomic.syncthingandroid.http.StrictJson;
 import com.nutomic.syncthingandroid.model.Config;
 import com.nutomic.syncthingandroid.model.Completion;
 import com.nutomic.syncthingandroid.model.CompletionInfo;
@@ -112,23 +116,10 @@ public class RestApi {
      */
     private long mPreviousConnectionTime = 0;
 
-    /**
-     * In the last-finishing {@link readConfigFromRestApi} callback, we have to call
-     * {@link SyncthingService#onApiAvailable} to indicate that the RestApi class is fully initialized.
-     * We do this to avoid getting stuck with our main thread due to synchronous REST queries.
-     * The correct indication of full initialisation is crucial to stability as other listeners of
-     * {@link SettingsActivity#onServiceStateChange} needs cached config and system information available.
-     * e.g. SettingsFragment need "mLocalDeviceId"
-     */
-    private Boolean asyncQueryConfigComplete = false;
-    private Boolean asyncQueryVersionComplete = false;
-    private Boolean asyncQuerySystemInfoComplete = false;
+    static final String PREF_LAST_BINARY_VERSION = "lastBinaryVersion";
 
-    /**
-     * Object that must be locked upon accessing the following variables:
-     * asyncQueryConfigComplete, asyncQueryVersionComplete, asyncQuerySystemInfoComplete
-     */
-    private final Object mAsyncQueryCompleteLock = new Object();
+    private final Handler mInitHandler = new Handler(Looper.getMainLooper());
+    private final RestApiInitCoordinator mInitCoordinator;
 
     /**
      * Object that must be locked upon accessing mConfig
@@ -147,66 +138,109 @@ public class RestApi {
 
     @Inject NotificationHandler mNotificationHandler;
 
+    public interface OnApiAvailableListener {
+        void onApiAvailable();
+    }
+
+    public interface OnApiInitFailedListener {
+        void onApiInitFailed(String reason);
+    }
+
+    interface LogLevelCacheStore {
+        String getLastBinaryVersion();
+        void save(Set<String> packages, String binaryVersion);
+    }
+
+    private final OnApiAvailableListener mOnApiAvailableListener;
+    private final OnApiInitFailedListener mOnApiInitFailedListener;
+    private final OnConfigChangedListener mOnConfigChangedListener;
+
     public RestApi(Context context, URL url, String apiKey, OnApiAvailableListener apiListener,
+                   OnConfigChangedListener configListener) {
+        this(context, url, apiKey, apiListener, null, configListener);
+    }
+
+    public RestApi(Context context, URL url, String apiKey, OnApiAvailableListener apiListener,
+                   OnApiInitFailedListener initFailedListener,
                    OnConfigChangedListener configListener) {
         ((SyncthingApp) context.getApplicationContext()).component().inject(this);
         mContext = context;
         mUrl = url;
         mApiKey = apiKey;
         mOnApiAvailableListener = apiListener;
+        mOnApiInitFailedListener = initFailedListener;
         mOnConfigChangedListener = configListener;
+        mInitCoordinator = createInitCoordinator();
     }
 
-    public interface OnApiAvailableListener {
-        void onApiAvailable();
+    private RestApiInitCoordinator createInitCoordinator() {
+        RestApiInitCoordinator.Transport transport = new RestApiInitCoordinator.Transport() {
+            @Override
+            public void fetchVersion(RestApiInitCoordinator.ResponseCallback callback) {
+                new GetRequest(mContext, mUrl, GetRequest.URI_VERSION, mApiKey, null,
+                        callback::onResponse,
+                        error -> callback.onError(String.valueOf(error)));
+            }
+
+            @Override
+            public void fetchConfig(RestApiInitCoordinator.ResponseCallback callback) {
+                new GetRequest(mContext, mUrl, GetRequest.URI_CONFIG, mApiKey, null,
+                        callback::onResponse,
+                        error -> callback.onError(String.valueOf(error)));
+            }
+
+            @Override
+            public void fetchSystemInfo(RestApiInitCoordinator.ResponseCallback callback) {
+                new GetRequest(mContext, mUrl, GetRequest.URI_SYSTEM, mApiKey, null,
+                        callback::onResponse,
+                        error -> callback.onError(String.valueOf(error)));
+            }
+        };
+        RestApiInitCoordinator.Scheduler scheduler = new RestApiInitCoordinator.Scheduler() {
+            @Override
+            public void schedule(Runnable task, long delayMs) {
+                mInitHandler.postDelayed(task, delayMs);
+            }
+
+            @Override
+            public void cancelAll() {
+                mInitHandler.removeCallbacksAndMessages(null);
+            }
+        };
+        RestApiInitCoordinator.CompletionListener completion = new RestApiInitCoordinator.CompletionListener() {
+            @Override
+            public void onInitSuccess(String version, Config config, SystemInfo systemInfo) {
+                mVersion = version;
+                Log.i(TAG, "Syncthing version is " + mVersion);
+                synchronized (mConfigLock) {
+                    mConfig = config;
+                }
+                mLocalDeviceId = systemInfo.myID;
+                mUrVersionMax = systemInfo.urVersionMax;
+                mCompletion.updateFromConfig(getDevices(true), getFolders());
+                updateDebugFacilitiesCache();
+                Log.v(TAG, "Reading config from REST completed.");
+                mOnApiAvailableListener.onApiAvailable();
+            }
+
+            @Override
+            public void onInitFailure(String reason) {
+                Log.e(TAG, "Authenticated REST initialization failed: " + reason);
+                if (mOnApiInitFailedListener != null) {
+                    mOnApiInitFailedListener.onApiInitFailed(reason);
+                }
+            }
+        };
+        return new RestApiInitCoordinator(transport, scheduler, completion);
     }
-
-    private final OnApiAvailableListener mOnApiAvailableListener;
-
-    private final OnConfigChangedListener mOnConfigChangedListener;
 
     /**
-     * Gets local device ID, syncthing version and config, then calls all OnApiAvailableListeners.
+     * Gets local device ID, syncthing version and config, then calls {@link OnApiAvailableListener}
+     * (or {@link OnApiInitFailedListener} after bounded retries are exhausted).
      */
     public void readConfigFromRestApi() {
         Log.v(TAG, "Reading config from REST ...");
-        synchronized (mAsyncQueryCompleteLock) {
-            asyncQueryVersionComplete = false;
-            asyncQueryConfigComplete = false;
-            asyncQuerySystemInfoComplete = false;
-        }
-        new GetRequest(mContext, mUrl, GetRequest.URI_VERSION, mApiKey, null, result -> {
-            JsonObject json = new JsonParser().parse(result).getAsJsonObject();
-            mVersion = json.get("version").getAsString();
-            Log.i(TAG, "Syncthing version is " + mVersion);
-            updateDebugFacilitiesCache();
-            synchronized (mAsyncQueryCompleteLock) {
-                asyncQueryVersionComplete = true;
-                checkReadConfigFromRestApiCompleted();
-            }
-        });
-        new GetRequest(mContext, mUrl, GetRequest.URI_CONFIG, mApiKey, null, result -> {
-            onReloadConfigComplete(result);
-            synchronized (mAsyncQueryCompleteLock) {
-                asyncQueryConfigComplete = true;
-                checkReadConfigFromRestApiCompleted();
-            }
-        });
-        getSystemInfo(info -> {
-            mLocalDeviceId = info.myID;
-            mUrVersionMax = info.urVersionMax;
-            synchronized (mAsyncQueryCompleteLock) {
-                asyncQuerySystemInfoComplete = true;
-                checkReadConfigFromRestApiCompleted();
-            }
-        });
-    }
-
-    private void checkReadConfigFromRestApiCompleted() {
-        if (asyncQueryVersionComplete && asyncQueryConfigComplete && asyncQuerySystemInfoComplete) {
-            Log.v(TAG, "Reading config from REST completed.");
-            mOnApiAvailableListener.onApiAvailable();
-        }
+        mInitCoordinator.start();
     }
 
     public void reloadConfig() {
@@ -214,17 +248,17 @@ public class RestApi {
     }
 
     private void onReloadConfigComplete(String result) {
-        Boolean configParseSuccess;
-        synchronized(mConfigLock) {
-            mConfig = new Gson().fromJson(result, Config.class);
-            configParseSuccess = mConfig != null;
+        Config parsed = RestApiInitCoordinator.parseConfig(result);
+        if (parsed == null) {
+            Log.w(TAG, "onReloadConfigComplete: Ignoring malformed config response");
+            return;
         }
-        if (!configParseSuccess) {
-            throw new RuntimeException("config is null: " + result);
+        synchronized (mConfigLock) {
+            mConfig = parsed;
         }
         Log.v(TAG, "onReloadConfigComplete: Successfully parsed configuration.");
         if (BuildConfig.DEBUG) {
-            Log.v(TAG, "mConfig.remoteIgnoredDevices = " + new Gson().toJson(mConfig.remoteIgnoredDevices));
+            Log.v(TAG, "mConfig.remoteIgnoredDevices = " + new Gson().toJson(parsed.remoteIgnoredDevices));
         }
 
         // Update cached device and folder information stored in the mCompletion model.
@@ -232,33 +266,52 @@ public class RestApi {
     }
 
     /**
-     * Parses the Syncthing v2 {@code /rest/system/loglevels} response and returns the package
-     * names under {@code "packages"}, or {@code null} if the payload is missing or malformed.
+     * Strictly parses the Syncthing v2 {@code /rest/system/loglevels} response and returns the
+     * package names under {@code "packages"}, or {@code null} if the JSON is malformed/lenient,
+     * missing {@code "packages"}, empty, or contains any blank package name or non-string value.
      */
     static Set<String> parseLogLevelPackages(String jsonResult) {
-        if (jsonResult == null || jsonResult.trim().isEmpty()) {
+        JsonObject root = StrictJson.parseObject(jsonResult);
+        if (root == null) {
             return null;
         }
-        try {
-            JsonElement parsed = JsonParser.parseString(jsonResult);
-            if (parsed == null || !parsed.isJsonObject()) {
-                return null;
-            }
-            JsonElement packagesElement = parsed.getAsJsonObject().get("packages");
-            if (packagesElement == null || !packagesElement.isJsonObject()) {
-                return null;
-            }
-            JsonObject jsonPackages = packagesElement.getAsJsonObject();
-            Set<String> packages = new HashSet<>();
-            for (String packageName : jsonPackages.keySet()) {
-                if (packageName != null && !packageName.isEmpty()) {
-                    packages.add(packageName);
-                }
-            }
-            return packages;
-        } catch (Exception e) {
+        JsonElement packagesElement = root.get("packages");
+        if (packagesElement == null || !packagesElement.isJsonObject()) {
             return null;
         }
+        JsonObject jsonPackages = packagesElement.getAsJsonObject();
+        if (jsonPackages.size() == 0) {
+            return null;
+        }
+        Set<String> packages = new HashSet<>();
+        for (Map.Entry<String, JsonElement> entry : jsonPackages.entrySet()) {
+            String packageName = entry.getKey();
+            JsonElement value = entry.getValue();
+            if (packageName == null || packageName.isEmpty() || !packageName.equals(packageName.trim())) {
+                return null;
+            }
+            if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+                return null;
+            }
+            packages.add(packageName);
+        }
+        return packages.isEmpty() ? null : packages;
+    }
+
+    /**
+     * Parses and stores log-level packages only if the payload is valid, preserving the
+     * previous cached packages and binary version on any rejected payload.
+     */
+    static boolean applyLogLevelPackagesIfValid(String jsonResult, String binaryVersion, LogLevelCacheStore store) {
+        if (binaryVersion == null || binaryVersion.isEmpty() || store == null) {
+            return false;
+        }
+        Set<String> facilitiesToStore = parseLogLevelPackages(jsonResult);
+        if (facilitiesToStore == null) {
+            return false;
+        }
+        store.save(facilitiesToStore, binaryVersion);
+        return true;
     }
 
     /**
@@ -268,21 +321,27 @@ public class RestApi {
      * Precondition: {@link #mVersion} read from REST
      */
     private void updateDebugFacilitiesCache() {
-        final String PREF_LAST_BINARY_VERSION = "lastBinaryVersion";
-        if (!mVersion.equals(PreferenceManager.getDefaultSharedPreferences(mContext).getString(PREF_LAST_BINARY_VERSION, ""))) {
+        final SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(mContext);
+        final LogLevelCacheStore store = new LogLevelCacheStore() {
+            @Override
+            public String getLastBinaryVersion() {
+                return prefs.getString(PREF_LAST_BINARY_VERSION, "");
+            }
+
+            @Override
+            public void save(Set<String> packages, String binaryVersion) {
+                prefs.edit()
+                        .putStringSet(Constants.PREF_DEBUG_FACILITIES_AVAILABLE, packages)
+                        .putString(PREF_LAST_BINARY_VERSION, binaryVersion)
+                        .apply();
+            }
+        };
+        if (!mVersion.equals(store.getLastBinaryVersion())) {
             // First binary launch or binary upgraded case.
             new GetRequest(mContext, mUrl, GetRequest.URI_LOGLEVELS, mApiKey, null, result -> {
-                Set<String> facilitiesToStore = parseLogLevelPackages(result);
-                if (facilitiesToStore == null) {
-                    Log.w(TAG, "updateDebugFacilitiesCache: Failed to parse log level packages. result=" + result);
-                    return;
+                if (!applyLogLevelPackagesIfValid(result, mVersion, store)) {
+                    Log.w(TAG, "updateDebugFacilitiesCache: Rejected invalid log level packages payload");
                 }
-                // Store available packages and current binary version together so we only
-                // refresh after a binary update once a valid payload has been parsed.
-                PreferenceManager.getDefaultSharedPreferences(mContext).edit()
-                    .putStringSet(Constants.PREF_DEBUG_FACILITIES_AVAILABLE, facilitiesToStore)
-                    .putString(PREF_LAST_BINARY_VERSION, mVersion)
-                    .apply();
             });
         }
     }
@@ -410,6 +469,7 @@ public class RestApi {
     }
 
     public void shutdown() {
+        mInitCoordinator.cancel();
         mNotificationHandler.cancelRestartNotification();
     }
 
