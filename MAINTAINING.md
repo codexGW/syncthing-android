@@ -17,7 +17,7 @@ All CI and local release builds run inside the pinned container defined in [`doc
 | Gradle | `8.5` | `gradle/wrapper/gradle-wrapper.properties` |
 | Android Gradle Plugin | `7.3.1` | `build.gradle.kts` |
 | `compileSdk` / `buildToolsVersion` | `34` / `34.0.0` | `app/build.gradle.kts`, `docker/Dockerfile` |
-| `targetSdk` / `minSdk` | `33` / `21` | `app/build.gradle.kts` |
+| `targetSdk` / `minSdk` | `34` / `21` | `app/build.gradle.kts` |
 | Android NDK | r28c (`28.2.13676358`) | `build.gradle.kts` (`ndkVersionShared`), `docker/Dockerfile` (`NDK_VERSION`) |
 | Go toolchain | `1.27.4` with `GOTOOLCHAIN=local` (SHA-256 verified) | `docker/Dockerfile` |
 | Native packaging | `useLegacyPackaging = true` | `app/build.gradle.kts` |
@@ -39,17 +39,21 @@ All CI and local release builds run inside the pinned container defined in [`doc
 
 ---
 
-## 2. Future `targetSdk >= 34` Considerations
+## 2. Target SDK and Future `targetSdk >= 35` Considerations
 
-`targetSdk` is intentionally pinned to `33` for the current wrapper architecture. Do **not** raise `targetSdk` to `34` or higher without a dedicated service-design and OS verification review covering:
+`targetSdk` is set to `34` (Android 14) using the `specialUse` foreground service type (`android.permission.FOREGROUND_SERVICE_SPECIAL_USE`, `android:foregroundServiceType="specialUse"`, and `android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE`).
 
-1. **Foreground service type (`dataSync` is unsuitable):** Do **not** declare `foregroundServiceType="dataSync"`. On Android 15 (API 35+), `dataSync` foreground services are capped at 6 hours per 24-hour window and restricted from starting from `BOOT_COMPLETED`.
-2. **Preferred starting candidate (`specialUse`):** For a sideloaded, continuously running user-configured peer-to-peer sync daemon, `specialUse` (`android.permission.FOREGROUND_SERVICE_SPECIAL_USE` + `android:foregroundServiceType="specialUse"` + `<property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="..." />` with a truthful description of continuous local/peer file sync) is the preferred starting candidate. Re-verify OS eligibility and behavior on the target Android versions when making the change.
-3. **Full OS compatibility review:** Before bumping `targetSdk`, audit and test:
-   - Boot startup (`BOOT_COMPLETED` and `MY_PACKAGE_REPLACED`)
-   - Dynamic `BroadcastReceiver` registrations (`RECEIVER_EXPORTED` vs `RECEIVER_NOT_EXPORTED`)
-   - Foreground service timeout and notification dismissal behavior
-   - Background LAN discovery and continuous socket/transfer stability under Doze and App Standby
+- **Why `specialUse` (and never `dataSync`):** On Android 15 (API 35+), `dataSync` foreground services are capped at 6 hours per 24-hour window and restricted from starting from `BOOT_COMPLETED`. `specialUse` fits a sideloaded, continuously running user-configured peer-to-peer sync daemon without those restrictions.
+- **Invariants for `targetSdk = 34`:**
+  - `SyncthingService` enters the foreground via `ForegroundServiceCompat.startForegroundSpecialUse(...)` passing `ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE` on API 34+ and the two-argument `startForeground` on API < 34.
+  - Service startup (`BootReceiver`, `AppConfigReceiver`, `MainActivity`, `WebGuiActivity`) pre-checks storage permission and handles refused background starts (`IllegalStateException` / `ForegroundServiceStartNotAllowedException` / `SecurityException`) without crashing.
+  - Internal non-exported components (such as `LogActivity`) are launched only with explicit intents.
+  - Dynamic receivers in `ReceiverManager` intentionally keep the two-argument `registerReceiver` without an export flag: their filters contain only protected system broadcasts (exempt from the `targetSdk = 34` flag requirement), and Android 13 does not deliver the initial sticky `CONNECTIVITY_ACTION` broadcast to a receiver registered with `Context.RECEIVER_NOT_EXPORTED`.
+- **Before raising `targetSdk` to `35` or higher:**
+  1. **Standalone toolchain PR:** Raising `compileSdk` past 34 requires updating `docker/Dockerfile` (`platforms;android-35+`, `build-tools`), AGP (`8.x`), and JDK (`17`) in a dedicated toolchain PR per Section 1.
+  2. **Edge-to-edge layout retrofit (API 35+, opt-out removed at API 36):** Audit and apply `WindowInsets` / `fitsSystemWindows` across `FirstStartActivity` and every toolbar-bearing Activity so toolbars and bottom buttons do not collide with system bars or display cutouts.
+  3. **Predictive back (API 36+) and `ACCESS_LOCAL_NETWORK` (API 37+):** Migrate `onBackPressed()` overrides to `OnBackPressedCallback` for API 36+, and add `ACCESS_LOCAL_NETWORK` permission handling (plus localhost Certificate Transparency verification) for API 37+.
+  4. **Full OS compatibility review:** Re-verify `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED`, `specialUse` eligibility, ongoing notification dismissal, and background LAN discovery / Doze stability on target OS releases.
 
 ---
 
@@ -169,7 +173,7 @@ Android does not allow in-place upgrades across different signing certificates. 
 Every pull request and push to `main` runs `.github/workflows/build-app.yaml` inside `docker/Dockerfile` and verifies:
 
 - **Native ELF & 16 KB `PT_LOAD` alignment (`scripts/verify-apk.sh`):** Every post-strip `lib/*/*.so` is checked with pinned NDK `llvm-readelf` for expected `e_machine`, PIE (`ET_DYN`), non-zero entry point and valid `PT_INTERP` on `libsyncthing.so`, and `PT_LOAD` segment alignment `p_align >= 0x4000` (16384).
-- **Manifest & badging (`aapt2`):** Exact `applicationId`, default/localized/launcher labels, `targetSdkVersion='33'`, requested `native-code` ABIs, `extractNativeLibs` absent or `true`, exact `${applicationId}.action.START/STOP` actions on `AppConfigReceiver`, and zero `com.nutomic.syncthingandroid` authority or action collisions.
+- **Manifest & badging (`aapt2`):** Exact `applicationId`, default/localized/launcher labels, `targetSdkVersion='34'`, `FOREGROUND_SERVICE_SPECIAL_USE` permission, `SyncthingService` `foregroundServiceType="specialUse"` with `exported="false"` and non-empty `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`, requested `native-code` ABIs, `extractNativeLibs` absent or `true`, exact `${applicationId}.action.START/STOP` actions on `AppConfigReceiver`, and zero `com.nutomic.syncthingandroid` authority or action collisions.
 - **Compressed native packaging:** No duplicate ZIP entries and every `lib/*/*.so` stored compressed (`ZIP_DEFLATED` / `Defl*`), consistent with `useLegacyPackaging = true`.
 - **Informational `zipalign -c -P 16 -v 4`:** Logged for visibility only and never fails the check (compressed `.so` entries under `useLegacyPackaging = true` are extracted at install time rather than memory-mapped directly from the APK).
 - **Fail-closed release signing & `scripts/release.sh` self-test:** Verifies `check-version.bash`, bare `assembleDebug` without signing env, fail-closed rejections of unsigned/partial/conflicting release invocations, and an end-to-end `scripts/release.sh` run (normal + `--rehearsal` + negative guards) using a throwaway PKCS12 keystore outside the workspace.
@@ -213,18 +217,18 @@ Use an Android emulator for quick smoke checks, UI/lifecycle regression tests, a
       x86_64
   ```
 
-- **System images:** Android 17 Google APIs `x86_64` system images — a standard 4 KB image and a 16 KB page-size image (`google_apis_ps16k`) — work with a Pixel 7 AVD profile, including headless runs. Confirm the active page size with `adb -s <serial> shell getconf PAGE_SIZE` (`4096` vs. `16384`).
+- **System images:** The `x86_64` debug build has been run on Google APIs emulator images for Android 12, 13, 14, and 17 (including an Android 17 16 KB page-size image, `google_apis_ps16k`). Confirm the active page size with `adb -s <serial> shell getconf PAGE_SIZE` (`4096` vs. `16384`).
 - **`adb` cautions when a physical phone is attached:** Always pass an explicit `-s <serial>` to every `adb` command so installs or shell actions never hit the wrong target, and do not mix `adb` binaries of different versions on the same host (on a version mismatch `adb` kills and restarts the shared server, interrupting commands, port forwards, and sessions running through it).
 - **Limits of emulator testing:**
-  - **No Play Protect check:** The tested Android 17 **Google APIs** images (no Google Play Store) did not show the Play Protect prompt during `adb install` — `verifier_verify_adb_installs` was `0` and `com.android.vending` was only a stub — so an emulator install pass says nothing about Play Protect behavior on real devices. Play Store images and other Android versions were not tested.
-  - **Not the shipped ABI:** These runs exercise the `x86_64` debug binary, not the shipped `arm64-v8a` release binary.
+  - **Play Protect check requires a Play Store image:** Google APIs images without the Google Play Store show no Play Protect prompt during install. On an Android 17 Google Play emulator image, a build targeting API 33 is blocked with **"Unsafe app blocked"** and a build targeting API 34 installs without that dialog; over `adb install` the dialog appears only when the `verifier_verify_adb_installs` global setting is `1`, while sideloading on the device shows it regardless.
+  - **Not the shipped ABI:** The shipped `arm64-v8a` release APK installs on an `x86_64` emulator image, but its `libsyncthing.so` crashes with `SIGSEGV` under ARM translation, so emulator runtime tests use `x86_64` debug builds rather than the shipped `arm64-v8a` release binary.
   - **No peers by default:** Emulators have no configured Syncthing peers out of the box and do not replace physical-device testing for peer transfers, OEM background/Doze behavior, or final release sign-off.
 
 ### 13-Item Device Verification Checklist
 
 Run this checklist before cutover, after major Android OS updates, and whenever Syncthing core or wrapper runtime code changes significantly:
 
-1. **Install & no default Camera share:** Clean install completes cleanly and does not automatically create or share a default Camera folder. On real devices with Play Protect enabled (observed on a Pixel on Android 17 because `targetSdk` is 33), `adb install` may block on an on-device **Google Play Protect** prompt (**"Unsafe app blocked"**) until answered: choose **More details** → **Install anyway** on the device to proceed. Dismissing the prompt with **Got it** leaves the install blocked, and an unanswered prompt timed out after roughly 11 minutes in testing, failing `adb install` with `INSTALL_FAILED_VERIFICATION_FAILURE`. Do **not** disable Play Protect or the Android package verifier on a production device.
+1. **Install & no default Camera share:** Clean install completes cleanly and does not automatically create or share a default Camera folder. With `targetSdk = 34`, testing on an Android 17 Google Play emulator image did not trigger the Play Protect **"Unsafe app blocked"** dialog, though sideloading an APK that Play Protect has not seen before can still show **"App scan recommended"** (**Scan app** and **Don't install app**; **More details** → **Install without scanning** proceeds). When a blocking Play Protect prompt appears during `adb install`, choose **More details** → **Install anyway** on the device to proceed; tapping **Got it** fails the install immediately with `INSTALL_FAILED_VERIFICATION_FAILURE`, and an unanswered prompt fails the same way after about 11 minutes. Do **not** disable Play Protect or the Android package verifier on a production device.
 2. **Version & single process:** App UI and Web GUI report the expected app version and Syncthing core v2.x version, and exactly one `libsyncthing.so` process is running for the app's UID.
 3. **Web GUI over localhost TLS:** Opening the Web GUI connects cleanly over HTTPS to localhost without certificate or authentication errors.
 4. **End-to-end file transfer (`sha256sum`):** Sync test files in both directions with a peer and verify byte-for-byte integrity via `sha256sum`.
@@ -431,7 +435,7 @@ Never hand the archived v1 client a v2 config or database, and never run the sam
 - **After Android OS updates:** Re-run the 13-item device checklist (paying special attention to background survival, boot auto-start, run conditions, storage access, and `logcat`).
 - **Yearly check:** Audit pinned dependencies and Docker base image digest, verify signing key backups by running a recovery test on both offline copies, and review the toolchain upgrade triggers in Section 1.
 - **Exit-ramp triggers:** Re-evaluate continuing this fork (and plan a clean migration to a maintained alternative) if:
-  - A future Android OS release enforces `targetSdk >= 34` / foreground service restrictions that break continuous sideloaded syncing without a major architectural rewrite,
+  - A future Android OS release enforces `targetSdk >= 35` / foreground service restrictions that break continuous sideloaded syncing without a major architectural rewrite,
   - Upstream Syncthing introduces breaking v3/REST/config changes exceeding the fork's maintenance budget, or
   - A well-maintained, auditable upstream or community Android client reaches feature and reliability parity.
 
