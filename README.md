@@ -34,9 +34,9 @@ To track releases automatically with [Obtainium](https://github.com/ImranR98/Obt
 
 ### Google Play Protect
 
-The app targets Android 14 (API 34). In testing on an Android 17 Google Play emulator image, a build targeting API 33 triggered the Play Protect **"Unsafe app blocked"** dialog while a build targeting API 34 installed without that dialog.
+The app targets Android 14 (API 34). In testing with `x86_64` debug builds on an Android 17 Google Play emulator image, a build targeting API 33 triggered the Play Protect **"Unsafe app blocked"** dialog while a build targeting API 34 installed without that dialog.
 
-Sideloading an APK that Google Play Protect has not seen before can still show **"App scan recommended"** with **Scan app** and **Don't install app**. Verify the release's `.sha256` checksum and signing certificate fingerprint against `.github/release-cert-sha256.txt` before installing; you can then choose **Scan app**, or tap **More details** → **Install without scanning** to proceed.
+Sideloading an APK that Google Play Protect has not seen before can still show **"App scan recommended"** with **Scan app** and **Don't install app**. Verify the release APK against its `.sha256` file and compare its signing certificate fingerprint against `.github/release-cert-sha256.txt` before installing; you can then choose **Scan app**, or tap **More details** → **Install without scanning** to proceed.
 
 See [`MAINTAINING.md`](MAINTAINING.md#2-target-sdk-and-future-targetsdk--35-considerations) for the current `targetSdk` details and future upgrade considerations.
 
