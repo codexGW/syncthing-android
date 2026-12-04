@@ -11,6 +11,7 @@ import android.content.SharedPreferences;
 import android.os.Build;
 import androidx.annotation.StringRes;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.ServiceCompat;
 import android.util.Log;
 
 import com.nutomic.syncthingandroid.R;
@@ -129,7 +130,7 @@ public class NotificationHandler {
         if (startForegroundService != lastStartForegroundService) {
             if (!startForegroundService) {
                 Log.v(TAG, "Stopping foreground service");
-                service.stopForeground(false);
+                ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_DETACH);
             }
         }
 
@@ -167,13 +168,18 @@ public class NotificationHandler {
                 .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_MIN)
                 .setContentIntent(PendingIntent.getActivity(mContext, 0, intent, Constants.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+        Notification notification = builder.build();
+        boolean inForeground = false;
         if (!appShutdownInProgress) {
             if (startForegroundService) {
                 Log.v(TAG, "Starting foreground service or updating notification");
-                service.startForeground(idToShow, builder.build());
+                inForeground = ForegroundServiceCompat.startForegroundSpecialUse(service, idToShow, notification);
+                if (!inForeground) {
+                    mNotificationManager.notify(idToShow, notification);
+                }
             } else {
                 Log.v(TAG, "Updating notification");
-                mNotificationManager.notify(idToShow, builder.build());
+                mNotificationManager.notify(idToShow, notification);
             }
         } else {
             mNotificationManager.cancel(idToShow);
@@ -181,7 +187,7 @@ public class NotificationHandler {
         mNotificationManager.cancel(idToCancel);
 
         // Remember last notification visibility.
-        lastStartForegroundService = startForegroundService;
+        lastStartForegroundService = inForeground;
     }
 
     /**
@@ -253,9 +259,9 @@ public class NotificationHandler {
         mNotificationManager.notify(notificationId, n);
     }
 
-    public void showStoragePermissionRevokedNotification() {
+    private Notification buildStoragePermissionRevokedNotification() {
         Intent intent = new Intent(mContext, FirstStartActivity.class);
-        Notification n = getNotificationBuilder(mInfoChannel)
+        return getNotificationBuilder(mInfoChannel)
                 .setContentTitle(mContext.getString(R.string.syncthing_terminated))
                 .setContentText(mContext.getString(R.string.toast_write_storage_permission_required))
                 .setSmallIcon(R.drawable.ic_stat_notify)
@@ -263,7 +269,20 @@ public class NotificationHandler {
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
                 .build();
-        mNotificationManager.notify(ID_MISSING_PERM, n);
+    }
+
+    public void showStoragePermissionRevokedNotification() {
+        mNotificationManager.notify(ID_MISSING_PERM, buildStoragePermissionRevokedNotification());
+    }
+
+    public void showStoragePermissionRevokedNotification(SyncthingService service) {
+        Notification notification = buildStoragePermissionRevokedNotification();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && ForegroundServiceCompat.startForegroundSpecialUse(service, ID_MISSING_PERM, notification)) {
+            ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_DETACH);
+            return;
+        }
+        mNotificationManager.notify(ID_MISSING_PERM, notification);
     }
 
     public void showRestartNotification() {

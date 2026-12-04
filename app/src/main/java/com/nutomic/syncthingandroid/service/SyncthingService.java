@@ -223,7 +223,7 @@ public class SyncthingService extends Service {
         if (!mStoragePermissionGranted) {
             Log.e(TAG, "User revoked storage permission. Stopping service.");
             if (mNotificationHandler != null) {
-                mNotificationHandler.showStoragePermissionRevokedNotification();
+                mNotificationHandler.showStoragePermissionRevokedNotification(this);
             }
             stopSelf();
             return START_NOT_STICKY;
