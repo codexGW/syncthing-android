@@ -313,7 +313,6 @@ public class NotificationHandler {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 && ForegroundServiceCompat.startForegroundSpecialUse(service, ID_MISSING_PERM, notification)) {
             ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_DETACH);
-            return;
         }
         mNotificationManager.notify(ID_MISSING_PERM, notification);
     }

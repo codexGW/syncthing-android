@@ -220,12 +220,13 @@ public class SyncthingService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Log.v(TAG, "onStartCommand");
+        mStoragePermissionGranted = PermissionUtil.haveStoragePermission(this);
         if (!mStoragePermissionGranted) {
             Log.e(TAG, "User revoked storage permission. Stopping service.");
             if (mNotificationHandler != null) {
                 mNotificationHandler.showStoragePermissionRevokedNotification(this);
             }
-            stopSelf();
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
 
@@ -233,7 +234,7 @@ public class SyncthingService extends Service {
 
         if (!mNotificationHandler.updatePersistentNotification(this)) {
             Log.e(TAG, "Stopping SyncthingService because it could not enter the foreground.");
-            stopSelf();
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
 
