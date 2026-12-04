@@ -234,12 +234,24 @@ public class NotificationHandler {
     }
 
     /**
-     * Calculate a deterministic ID between 1000 and 2000 to avoid duplicate
+     * Calculate a deterministic ID between 1000 and 1999 to avoid duplicate
      * notification ids for different device, folder consent popups triggered
      * by {@link EventProcessor}.
      */
     public int getNotificationIdFromText(String text) {
-        return 1000 + text.hashCode() % 1000;
+        return consentNotificationIdFromText(text);
+    }
+
+    static int consentNotificationIdFromText(String text) {
+        return consentNotificationIdForHash(text.hashCode());
+    }
+
+    static int consentNotificationIdForHash(int hashCode) {
+        int remainder = hashCode % 1000;
+        if (remainder < 0) {
+            remainder += 1000;
+        }
+        return 1000 + remainder;
     }
 
     /**
