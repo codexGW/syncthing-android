@@ -403,7 +403,11 @@ for line in xmltree_lines:
             while stack and stack[-1][0] >= indent:
                 stack.pop()
             meta = {}
-            if tag == "service":
+            if tag == "uses-permission" and stack and stack[-1][1] == "manifest":
+                perm = {"name": None, "maxSdkVersion": None}
+                meta["uses_permission"] = perm
+                uses_permissions.append(perm)
+            elif tag == "service":
                 svc = {
                     "name": None,
                     "exported": None,
@@ -436,8 +440,8 @@ for line in xmltree_lines:
             name_val = m_name.group(1)
             cur_indent, cur_tag, cur_meta = stack[-1]
             cur_meta["name"] = name_val
-            if cur_tag == "uses-permission" and len(stack) >= 2 and stack[-2][1] == "manifest":
-                uses_permissions.append(name_val)
+            if cur_tag == "uses-permission" and "uses_permission" in cur_meta:
+                cur_meta["uses_permission"]["name"] = name_val
             elif cur_tag == "service" and "service" in cur_meta:
                 cur_meta["service"]["name"] = name_val
             elif cur_tag == "property" and "property" in cur_meta:
@@ -458,7 +462,12 @@ for line in xmltree_lines:
                             app_config_receiver_actions.append(name_val)
                         break
 
-        if stack and stack[-1][1] == "service" and "service" in stack[-1][2]:
+        if stack and stack[-1][1] == "uses-permission" and "uses_permission" in stack[-1][2]:
+            perm = stack[-1][2]["uses_permission"]
+            m_max_sdk = re.match(rf"^A:\s+{ATTR_NS}:maxSdkVersion(?:\([^)]*\))?=(.+)$", stripped)
+            if m_max_sdk:
+                perm["maxSdkVersion"] = m_max_sdk.group(1).strip()
+        elif stack and stack[-1][1] == "service" and "service" in stack[-1][2]:
             svc = stack[-1][2]["service"]
             m_exported = re.match(rf"^A:\s+{ATTR_NS}:exported(?:\([^)]*\))?=(.+)$", stripped)
             if m_exported:
@@ -472,7 +481,7 @@ for line in xmltree_lines:
             if m_val:
                 raw_val = m_val.group(1).strip()
                 prop["raw_value"] = raw_val
-                m_quoted = re.match(r'^"([^"]*)"(?:\s+\(Raw:.*\))?$', raw_val)
+                m_quoted = re.match(r'^"((?:[^"\\]|\\.)*)"(?:\s+\(Raw:.*\))?$', raw_val)
                 if m_quoted:
                     prop["value"] = m_quoted.group(1)
 
@@ -508,27 +517,38 @@ for act in all_actions:
     if act.startswith("com.nutomic.syncthingandroid.action."):
         fail(f"Manifest contains legacy upstream action: {act!r}")
 
-SPECIAL_USE_PERM = "android.permission.FOREGROUND_SERVICE_SPECIAL_USE"
+REQUIRED_FGS_PERMS = (
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+)
+SYNCTHING_SERVICE_FQCN = "com.nutomic.syncthingandroid.service.SyncthingService"
 SPECIAL_USE_TYPE = 0x40000000
 SPECIAL_USE_SUBTYPE_PROP = "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
 FALSE_BOOL_RE = re.compile(r"^(?:false|(?:\(type\s+0x12\))?0x0)$", re.IGNORECASE)
 INT_ATTR_RE = re.compile(r"^(?:\(type\s+0x[0-9a-f]+\))?(0x[0-9a-f]+|[0-9]+)$", re.IGNORECASE)
 
-has_special_use_perm = SPECIAL_USE_PERM in uses_permissions
-print(f"Manifest FGS specialUse:    permission={'present' if has_special_use_perm else 'MISSING'}")
-if not has_special_use_perm:
-    fail(f"Manifest missing required permission {SPECIAL_USE_PERM}")
+fgs_perm_summary = {}
+for req_perm in REQUIRED_FGS_PERMS:
+    matches = [p for p in uses_permissions if p["name"] == req_perm]
+    if not matches:
+        fgs_perm_summary[req_perm] = "MISSING"
+        fail(f"Manifest missing required permission {req_perm}")
+    else:
+        capped = [p["maxSdkVersion"] for p in matches if p["maxSdkVersion"] is not None]
+        if capped:
+            fgs_perm_summary[req_perm] = f"maxSdkVersion={capped}"
+            fail(f"Manifest permission {req_perm} must not declare android:maxSdkVersion (got {capped})")
+        else:
+            fgs_perm_summary[req_perm] = "present"
+print(f"Manifest FGS permissions:   {fgs_perm_summary}")
 
 syncthing_services = [
     svc
     for svc in services
-    if svc["name"] in (
-        "com.nutomic.syncthingandroid.service.SyncthingService",
-        ".service.SyncthingService",
-    )
+    if svc["name"] == SYNCTHING_SERVICE_FQCN
 ]
 if len(syncthing_services) != 1:
-    fail(f"Manifest must declare exactly one SyncthingService (found {len(syncthing_services)})")
+    fail(f"Manifest must declare exactly one {SYNCTHING_SERVICE_FQCN} (found {len(syncthing_services)})")
 else:
     svc = syncthing_services[0]
     exported_val = svc["exported"]
