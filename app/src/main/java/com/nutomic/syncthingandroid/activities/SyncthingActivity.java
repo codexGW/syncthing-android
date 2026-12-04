@@ -24,6 +24,7 @@ public abstract class SyncthingActivity extends ThemedAppCompatActivity implemen
     public static final String EXTRA_KEY_GENERATION_IN_PROGRESS = "com.nutomic.syncthing-android.SyncthingActivity.KEY_GENERATION_IN_PROGRESS";
 
     private SyncthingService mSyncthingService;
+    private boolean mServiceBound = false;
 
     private final LinkedList<OnServiceConnectedListener> mServiceConnectedListeners = new LinkedList<>();
 
@@ -54,16 +55,27 @@ public abstract class SyncthingActivity extends ThemedAppCompatActivity implemen
         getSupportActionBar().setDisplayHomeAsUpEnabled(true);
     }
 
+    protected boolean shouldBindToService() {
+        return true;
+    }
+
     @Override
     protected void onPause() {
-        unbindService(this);
+        if (mServiceBound) {
+            unbindService(this);
+            mServiceBound = false;
+        }
         super.onPause();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        bindService(new Intent(this, SyncthingService.class), this, Context.BIND_AUTO_CREATE);
+        if (shouldBindToService()) {
+            // The connection must be released with unbindService() even if bindService() returns false.
+            bindService(new Intent(this, SyncthingService.class), this, Context.BIND_AUTO_CREATE);
+            mServiceBound = true;
+        }
     }
 
     @Override

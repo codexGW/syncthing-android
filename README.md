@@ -34,9 +34,11 @@ To track releases automatically with [Obtainium](https://github.com/ImranR98/Obt
 
 ### Google Play Protect
 
-Depending on your Android version and Play Protect settings, installing the APK may show a **Google Play Protect** dialog titled **"Unsafe app blocked"** saying *"This app was built for an older version of Android and doesn't include the latest privacy protections."*
+The app targets Android 14 (API 34). In testing with `x86_64` debug builds on an Android 17 Google Play emulator image, a build targeting API 33 triggered the Play Protect **"Unsafe app blocked"** dialog while a build targeting API 34 installed without that dialog.
 
-The warning refers to the app's Android 13 target (API 33), which this fork inherited from the archived upstream app; see [`MAINTAINING.md`](MAINTAINING.md#2-future-targetsdk--34-considerations) for why `targetSdk` is pinned there. If the checksum and signing certificate fingerprint both match the release and you want to continue, tap **More details** → **Install anyway**. Tap **Got it** to cancel.
+Sideloading an APK that Google Play Protect has not seen before can still show **"App scan recommended"** with **Scan app** and **Don't install app**. Verify the release APK against its `.sha256` file and compare its signing certificate fingerprint against `.github/release-cert-sha256.txt` before installing; you can then choose **Scan app**, or tap **More details** → **Install without scanning** to proceed.
+
+See [`MAINTAINING.md`](MAINTAINING.md#2-target-sdk-and-future-targetsdk--35-considerations) for the current `targetSdk` details and future upgrade considerations.
 
 ## Migrating from the Archived Official App
 

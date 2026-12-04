@@ -210,7 +210,7 @@ public class SyncthingService extends Service {
         mStoragePermissionGranted = PermissionUtil.haveStoragePermission(this);
 
         if (mNotificationHandler != null) {
-            mNotificationHandler.setAppShutdownInProgress(false);
+            mNotificationHandler.onServiceCreated(this);
         }
     }
 
@@ -220,12 +220,21 @@ public class SyncthingService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Log.v(TAG, "onStartCommand");
+        mStoragePermissionGranted = PermissionUtil.haveStoragePermission(this);
         if (!mStoragePermissionGranted) {
             Log.e(TAG, "User revoked storage permission. Stopping service.");
             if (mNotificationHandler != null) {
-                mNotificationHandler.showStoragePermissionRevokedNotification();
+                mNotificationHandler.showStoragePermissionRevokedNotification(this);
             }
-            stopSelf();
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+
+        mNotificationHandler.cancelStoragePermissionRevokedNotification();
+
+        if (!mNotificationHandler.updatePersistentNotification(this)) {
+            Log.e(TAG, "Stopping SyncthingService because it could not enter the foreground.");
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
 
@@ -794,6 +803,10 @@ public class SyncthingService extends Service {
             Log.i(TAG, "Shutting down syncthing binary due to missing storage permission.");
             shutdown(State.DISABLED, () -> {});
         }
+        if (mNotificationHandler != null) {
+            mNotificationHandler.updatePersistentNotification(this);
+            mNotificationHandler.onServiceDestroyed(this);
+        }
         super.onDestroy();
     }
 
@@ -960,7 +973,9 @@ public class SyncthingService extends Service {
         Log.v(TAG, "onServiceStateChange: from " + mCurrentState + " to " + newState);
         mCurrentState = newState;
         mHandler.post(() -> {
-            mNotificationHandler.updatePersistentNotification(this);
+            if (!mDestroyed) {
+                mNotificationHandler.updatePersistentNotification(this);
+            }
             for (Iterator<OnServiceStateChangeListener> i = mOnServiceStateChangeListeners.iterator();
                  i.hasNext(); ) {
                 OnServiceStateChangeListener listener = i.next();

@@ -26,9 +26,11 @@ import android.widget.Toast;
 import com.nutomic.syncthingandroid.R;
 import com.nutomic.syncthingandroid.databinding.ActivityWebGuiBinding;
 import com.nutomic.syncthingandroid.service.Constants;
+import com.nutomic.syncthingandroid.service.ForegroundServiceCompat;
 import com.nutomic.syncthingandroid.service.SyncthingService;
 import com.nutomic.syncthingandroid.service.SyncthingServiceBinder;
 import com.nutomic.syncthingandroid.util.ConfigXml;
+import com.nutomic.syncthingandroid.util.PermissionUtil;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -131,6 +133,11 @@ public class WebGuiActivity extends StateDialogActivity
     @SuppressLint("SetJavaScriptEnabled")
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (!PermissionUtil.haveStoragePermission(this)) {
+            startActivity(new Intent(this, FirstStartActivity.class));
+            finish();
+            return;
+        }
         binding = ActivityWebGuiBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
 
@@ -144,12 +151,12 @@ public class WebGuiActivity extends StateDialogActivity
 
         // SyncthingService needs to be started from this activity as the user
         // can directly launch this activity from the recent activity switcher.
-        Intent serviceIntent = new Intent(this, SyncthingService.class);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent);
-        } else {
-            startService(serviceIntent);
-        }
+        ForegroundServiceCompat.startSyncthingService(this, null);
+    }
+
+    @Override
+    protected boolean shouldBindToService() {
+        return !isFinishing() && PermissionUtil.haveStoragePermission(this);
     }
 
     @Override
@@ -191,16 +198,24 @@ public class WebGuiActivity extends StateDialogActivity
 
     @Override
     public void onPause() {
-        binding.webview.onPause();
-        binding.webview.pauseTimers();
+        if (binding != null) {
+            binding.webview.onPause();
+            binding.webview.pauseTimers();
+        }
         super.onPause();
     }
 
     @Override
     public void onResume() {
+        if (!PermissionUtil.haveStoragePermission(this)) {
+            startActivity(new Intent(this, FirstStartActivity.class));
+            finish();
+        }
         super.onResume();
-        binding.webview.resumeTimers();
-        binding.webview.onResume();
+        if (binding != null && !isFinishing()) {
+            binding.webview.resumeTimers();
+            binding.webview.onResume();
+        }
     }
 
     @Override
@@ -209,7 +224,9 @@ public class WebGuiActivity extends StateDialogActivity
         if (mSyncthingService != null) {
             mSyncthingService.unregisterOnServiceStateChangeListener(this);
         }
-        binding.webview.destroy();
+        if (binding != null) {
+            binding.webview.destroy();
+        }
         super.onDestroy();
     }
 

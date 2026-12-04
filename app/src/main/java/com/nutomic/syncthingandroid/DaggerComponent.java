@@ -38,4 +38,5 @@ public interface DaggerComponent {
     void inject(SettingsActivity.SettingsFragment fragment);
     void inject(ShareActivity activity);
     void inject(ThemedAppCompatActivity activity);
+    NotificationHandler notificationHandler();
 }

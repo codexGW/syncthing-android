@@ -343,8 +343,8 @@ if not sdk_match:
 else:
     actual_sdk = sdk_match.group(1)
     print(f"Badging targetSdkVersion: {actual_sdk}")
-    if actual_sdk != "33":
-        fail(f"aapt2 badging: targetSdkVersion {actual_sdk!r} != expected '33'")
+    if actual_sdk != "34":
+        fail(f"aapt2 badging: targetSdkVersion {actual_sdk!r} != expected '34'")
 
 label_matches = re.findall(r"^(application-label(?:-[^:]+)?):'([^']*)'", badging, re.MULTILINE)
 if not label_matches:
@@ -389,6 +389,8 @@ all_actions = []
 stack = []  # list of (indent, tag, metadata_dict)
 app_config_receiver_found = False
 app_config_receiver_actions = []
+uses_permissions = []
+services = []
 
 for line in xmltree_lines:
     stripped = line.lstrip(" ")
@@ -400,7 +402,25 @@ for line in xmltree_lines:
             tag = m_elem.group(1)
             while stack and stack[-1][0] >= indent:
                 stack.pop()
-            stack.append((indent, tag, {}))
+            meta = {}
+            if tag == "uses-permission" and stack and stack[-1][1] == "manifest":
+                perm = {"name": None, "maxSdkVersion": None}
+                meta["uses_permission"] = perm
+                uses_permissions.append(perm)
+            elif tag == "service":
+                svc = {
+                    "name": None,
+                    "exported": None,
+                    "foregroundServiceType": None,
+                    "properties": [],
+                }
+                meta["service"] = svc
+                services.append(svc)
+            elif tag == "property" and stack and stack[-1][1] == "service":
+                prop = {"name": None, "value": None, "raw_value": None}
+                meta["property"] = prop
+                stack[-1][2]["service"]["properties"].append(prop)
+            stack.append((indent, tag, meta))
     elif stripped.startswith("A: "):
         m_enl = re.match(rf"^A:\s+{ATTR_NS}:extractNativeLibs(?:\([^)]*\))?=(.+)$", stripped)
         if m_enl:
@@ -420,7 +440,13 @@ for line in xmltree_lines:
             name_val = m_name.group(1)
             cur_indent, cur_tag, cur_meta = stack[-1]
             cur_meta["name"] = name_val
-            if cur_tag == "receiver" and name_val in (
+            if cur_tag == "uses-permission" and "uses_permission" in cur_meta:
+                cur_meta["uses_permission"]["name"] = name_val
+            elif cur_tag == "service" and "service" in cur_meta:
+                cur_meta["service"]["name"] = name_val
+            elif cur_tag == "property" and "property" in cur_meta:
+                cur_meta["property"]["name"] = name_val
+            elif cur_tag == "receiver" and name_val in (
                 "com.nutomic.syncthingandroid.receiver.AppConfigReceiver",
                 ".receiver.AppConfigReceiver",
             ):
@@ -435,6 +461,31 @@ for line in xmltree_lines:
                         ):
                             app_config_receiver_actions.append(name_val)
                         break
+
+        if stack and stack[-1][1] == "uses-permission" and "uses_permission" in stack[-1][2]:
+            perm = stack[-1][2]["uses_permission"]
+            m_max_sdk = re.match(rf"^A:\s+{ATTR_NS}:maxSdkVersion(?:\([^)]*\))?=(.+)$", stripped)
+            if m_max_sdk:
+                perm["maxSdkVersion"] = m_max_sdk.group(1).strip()
+        elif stack and stack[-1][1] == "service" and "service" in stack[-1][2]:
+            svc = stack[-1][2]["service"]
+            m_exported = re.match(rf"^A:\s+{ATTR_NS}:exported(?:\([^)]*\))?=(.+)$", stripped)
+            if m_exported:
+                svc["exported"] = m_exported.group(1).strip()
+            m_fgs_type = re.match(rf"^A:\s+{ATTR_NS}:foregroundServiceType(?:\([^)]*\))?=(.+)$", stripped)
+            if m_fgs_type:
+                svc["foregroundServiceType"] = m_fgs_type.group(1).strip()
+        elif stack and stack[-1][1] == "property" and "property" in stack[-1][2]:
+            prop = stack[-1][2]["property"]
+            m_val = re.match(rf"^A:\s+{ATTR_NS}:value(?:\([^)]*\))?=(.+)$", stripped)
+            if m_val:
+                raw_val = m_val.group(1).strip()
+                prop["raw_value"] = raw_val
+                m_raw_pair = re.match(r'^"(.*)"\s+\(Raw:\s+"(.*)"\)$', raw_val)
+                if m_raw_pair:
+                    prop["value"] = m_raw_pair.group(1)
+                elif raw_val.startswith('"') and raw_val.endswith('"') and len(raw_val) >= 2:
+                    prop["value"] = raw_val[1:-1]
 
 print(f"Manifest extractNativeLibs: {extract_native_libs_vals or ['<absent (default true)>']}")
 TRUE_BOOL_RE = re.compile(r"^(?:true|(?:\(type\s+0x12\))?0x(?:ffffffff|1))$", re.IGNORECASE)
@@ -467,6 +518,76 @@ elif sorted(app_config_receiver_actions) != expected_receiver_actions:
 for act in all_actions:
     if act.startswith("com.nutomic.syncthingandroid.action."):
         fail(f"Manifest contains legacy upstream action: {act!r}")
+
+REQUIRED_FGS_PERMS = (
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+)
+SYNCTHING_SERVICE_FQCN = "com.nutomic.syncthingandroid.service.SyncthingService"
+SPECIAL_USE_TYPE = 0x40000000
+SPECIAL_USE_SUBTYPE_PROP = "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+FALSE_BOOL_RE = re.compile(r"^(?:false|(?:\(type\s+0x12\))?0x0)$", re.IGNORECASE)
+INT_ATTR_RE = re.compile(r"^(?:\(type\s+0x[0-9a-f]+\))?(0x[0-9a-f]+|[0-9]+)$", re.IGNORECASE)
+
+fgs_perm_summary = {}
+for req_perm in REQUIRED_FGS_PERMS:
+    matches = [p for p in uses_permissions if p["name"] == req_perm]
+    if not matches:
+        fgs_perm_summary[req_perm] = "MISSING"
+        fail(f"Manifest missing required permission {req_perm}")
+    else:
+        capped = [p["maxSdkVersion"] for p in matches if p["maxSdkVersion"] is not None]
+        if capped:
+            fgs_perm_summary[req_perm] = f"maxSdkVersion={capped}"
+            fail(f"Manifest permission {req_perm} must not declare android:maxSdkVersion (got {capped})")
+        else:
+            fgs_perm_summary[req_perm] = "present"
+print(f"Manifest FGS permissions:   {fgs_perm_summary}")
+
+syncthing_services = [
+    svc
+    for svc in services
+    if svc["name"] == SYNCTHING_SERVICE_FQCN
+]
+if len(syncthing_services) != 1:
+    fail(f"Manifest must declare exactly one {SYNCTHING_SERVICE_FQCN} (found {len(syncthing_services)})")
+else:
+    svc = syncthing_services[0]
+    exported_val = svc["exported"]
+    fgs_type_raw = svc["foregroundServiceType"]
+    subtype_props = [p for p in svc["properties"] if p["name"] == SPECIAL_USE_SUBTYPE_PROP]
+
+    print(
+        "Manifest SyncthingService:  "
+        f"exported={exported_val!r} foregroundServiceType={fgs_type_raw!r} "
+        f"subtype_props={len(subtype_props)}"
+    )
+
+    if exported_val is None or not FALSE_BOOL_RE.match(exported_val):
+        fail(f"SyncthingService must declare android:exported=\"false\" (got {exported_val!r})")
+
+    if fgs_type_raw is None:
+        fail("SyncthingService missing android:foregroundServiceType=\"specialUse\"")
+    else:
+        m_int = INT_ATTR_RE.match(fgs_type_raw)
+        if not m_int or int(m_int.group(1), 0) != SPECIAL_USE_TYPE:
+            fail(
+                f"SyncthingService android:foregroundServiceType must be specialUse "
+                f"({hex(SPECIAL_USE_TYPE)}), got {fgs_type_raw!r}"
+            )
+
+    if len(subtype_props) != 1:
+        fail(
+            f"SyncthingService must declare exactly one {SPECIAL_USE_SUBTYPE_PROP} property "
+            f"(found {len(subtype_props)})"
+        )
+    else:
+        subtype_val = subtype_props[0]["value"]
+        if subtype_val is None or not subtype_val.strip():
+            fail(
+                f"SyncthingService {SPECIAL_USE_SUBTYPE_PROP} property must have a non-empty value "
+                f"(got {subtype_props[0]['raw_value']!r})"
+            )
 
 # 6. Verify unzip -v shows every lib/*/*.so is stored compressed (Defl, not Stored)
 with open(unzip_list_file, encoding="utf-8", errors="replace") as fh:
