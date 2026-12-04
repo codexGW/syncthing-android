@@ -21,6 +21,8 @@ final class ForegroundNotificationCoordinator {
     }
 
     @Nullable
+    private Object mLiveService;
+    @Nullable
     private Object mForegroundOwner;
 
     boolean isForeground(@Nullable Object serviceToken) {
@@ -28,12 +30,16 @@ final class ForegroundNotificationCoordinator {
     }
 
     void onServiceCreated(@Nullable Object serviceToken) {
+        mLiveService = serviceToken;
         if (mForegroundOwner != serviceToken) {
             mForegroundOwner = null;
         }
     }
 
     void onServiceDestroyed(@Nullable Object serviceToken) {
+        if (mLiveService == serviceToken) {
+            mLiveService = null;
+        }
         if (mForegroundOwner == serviceToken) {
             mForegroundOwner = null;
         }
@@ -46,6 +52,9 @@ final class ForegroundNotificationCoordinator {
             boolean appShutdownInProgress,
             boolean wantForeground,
             Actions actions) {
+        if (serviceToken == null || mLiveService != serviceToken) {
+            return Outcome.OK;
+        }
         boolean wasForeground = isForeground(serviceToken);
         boolean shouldBeForeground = !appShutdownInProgress && wantForeground;
 

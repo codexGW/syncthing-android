@@ -49,6 +49,7 @@ public class ForegroundNotificationCoordinatorTest {
     public void firstPromotionRefusedOnApi26Plus_abortsStartWithoutPostingPersistentNotification() {
         ForegroundNotificationCoordinator coordinator = new ForegroundNotificationCoordinator();
         Object service = new Object();
+        coordinator.onServiceCreated(service);
         RecordingActions actions = new RecordingActions();
         actions.startForegroundResult = false;
 
@@ -68,6 +69,7 @@ public class ForegroundNotificationCoordinatorTest {
     public void promotedThenRefreshRefused_remainsForegroundAndDemotesOnShutdown() {
         ForegroundNotificationCoordinator coordinator = new ForegroundNotificationCoordinator();
         Object service = new Object();
+        coordinator.onServiceCreated(service);
 
         RecordingActions promote = new RecordingActions();
         assertEquals(
@@ -103,6 +105,7 @@ public class ForegroundNotificationCoordinatorTest {
         ForegroundNotificationCoordinator coordinator = new ForegroundNotificationCoordinator();
         Object firstService = new Object();
         Object secondService = new Object();
+        coordinator.onServiceCreated(firstService);
 
         RecordingActions promoteFirst = new RecordingActions();
         assertEquals(
@@ -129,6 +132,7 @@ public class ForegroundNotificationCoordinatorTest {
     public void preOreoBehavior_allowsNonForegroundNotificationAndExplicitDemotion() {
         ForegroundNotificationCoordinator coordinator = new ForegroundNotificationCoordinator();
         Object service = new Object();
+        coordinator.onServiceCreated(service);
 
         // API 25 disabled & !startOnBoot -> normal notification, no startForeground.
         RecordingActions disabled = new RecordingActions();
@@ -157,5 +161,46 @@ public class ForegroundNotificationCoordinatorTest {
         assertEquals(1, demoted.stopForegroundCalls);
         assertEquals(1, demoted.notifyPersistentCalls);
         assertEquals(1, demoted.cancelOtherCalls);
+    }
+
+    @Test
+    public void staleServiceInstanceUpdate_isIgnoredWithoutAffectingLiveForegroundOwner() {
+        ForegroundNotificationCoordinator coordinator = new ForegroundNotificationCoordinator();
+        Object serviceA = new Object();
+        Object serviceB = new Object();
+
+        coordinator.onServiceCreated(serviceA);
+        coordinator.onServiceDestroyed(serviceA);
+        coordinator.onServiceCreated(serviceB);
+
+        RecordingActions promoteB = new RecordingActions();
+        assertEquals(
+                ForegroundNotificationCoordinator.Outcome.OK,
+                coordinator.update(serviceB, Build.VERSION_CODES.UPSIDE_DOWN_CAKE, false, true, promoteB));
+        assertTrue(coordinator.isForeground(serviceB));
+        assertEquals(1, promoteB.startForegroundCalls);
+
+        RecordingActions staleApi34 = new RecordingActions();
+        assertEquals(
+                ForegroundNotificationCoordinator.Outcome.OK,
+                coordinator.update(serviceA, Build.VERSION_CODES.UPSIDE_DOWN_CAKE, false, true, staleApi34));
+        assertEquals(0, staleApi34.startForegroundCalls);
+        assertEquals(0, staleApi34.stopForegroundCalls);
+        assertEquals(0, staleApi34.notifyPersistentCalls);
+        assertEquals(0, staleApi34.cancelShownCalls);
+        assertEquals(0, staleApi34.cancelOtherCalls);
+        assertTrue(coordinator.isForeground(serviceB));
+        assertFalse(coordinator.isForeground(serviceA));
+
+        RecordingActions stalePreOreo = new RecordingActions();
+        assertEquals(
+                ForegroundNotificationCoordinator.Outcome.OK,
+                coordinator.update(serviceA, Build.VERSION_CODES.N_MR1, false, false, stalePreOreo));
+        assertEquals(0, stalePreOreo.startForegroundCalls);
+        assertEquals(0, stalePreOreo.stopForegroundCalls);
+        assertEquals(0, stalePreOreo.notifyPersistentCalls);
+        assertEquals(0, stalePreOreo.cancelShownCalls);
+        assertEquals(0, stalePreOreo.cancelOtherCalls);
+        assertTrue(coordinator.isForeground(serviceB));
     }
 }
