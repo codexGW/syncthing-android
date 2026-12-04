@@ -481,9 +481,11 @@ for line in xmltree_lines:
             if m_val:
                 raw_val = m_val.group(1).strip()
                 prop["raw_value"] = raw_val
-                m_quoted = re.match(r'^"((?:[^"\\]|\\.)*)"(?:\s+\(Raw:.*\))?$', raw_val)
-                if m_quoted:
-                    prop["value"] = m_quoted.group(1)
+                m_raw_pair = re.match(r'^"(.*)"\s+\(Raw:\s+"(.*)"\)$', raw_val)
+                if m_raw_pair:
+                    prop["value"] = m_raw_pair.group(1)
+                elif raw_val.startswith('"') and raw_val.endswith('"') and len(raw_val) >= 2:
+                    prop["value"] = raw_val[1:-1]
 
 print(f"Manifest extractNativeLibs: {extract_native_libs_vals or ['<absent (default true)>']}")
 TRUE_BOOL_RE = re.compile(r"^(?:true|(?:\(type\s+0x12\))?0x(?:ffffffff|1))$", re.IGNORECASE)
