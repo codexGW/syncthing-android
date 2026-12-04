@@ -265,6 +265,7 @@ public class SettingsActivity extends SyncthingActivity {
         private static final String TAG = "SettingsFragment";
         private static final String KEY_EXPORT_CONFIG = "export_config";
         private static final String KEY_IMPORT_CONFIG = "import_config";
+        private static final String KEY_OPEN_LOG = "open_log";
         private static final String KEY_UNDO_IGNORED_DEVICES_FOLDERS = "undo_ignored_devices_folders";
         private static final String KEY_ST_RESET_DATABASE = "st_reset_database";
         private static final String KEY_ST_RESET_DELTAS = "st_reset_deltas";
@@ -392,6 +393,7 @@ public class SettingsActivity extends SyncthingActivity {
             Preference importConfig = findPreference("import_config");
 
             Preference undoIgnoredDevicesFolders    = findPreference(KEY_UNDO_IGNORED_DEVICES_FOLDERS);
+            Preference openLog                      = findPreference(KEY_OPEN_LOG);
             Preference debugFacilitiesEnabled       = findPreference(Constants.PREF_DEBUG_FACILITIES_ENABLED);
             Preference environmentVariables         = findPreference("environment_variables");
             Preference stResetDatabase              = findPreference("st_reset_database");
@@ -424,6 +426,9 @@ public class SettingsActivity extends SyncthingActivity {
             importConfig.setOnPreferenceClickListener(this);
 
             undoIgnoredDevicesFolders.setOnPreferenceClickListener(this);
+            if (openLog != null) {
+                openLog.setOnPreferenceClickListener(this);
+            }
             debugFacilitiesEnabled.setOnPreferenceChangeListener(this);
             environmentVariables.setOnPreferenceChangeListener(this);
             stResetDatabase.setOnPreferenceClickListener(this);
@@ -855,6 +860,11 @@ public class SettingsActivity extends SyncthingActivity {
                                     })
                             .setNegativeButton(android.R.string.no, null)
                             .show();
+                    return true;
+                case KEY_OPEN_LOG:
+                    if (getActivity() != null) {
+                        startActivity(new Intent(getActivity(), LogActivity.class));
+                    }
                     return true;
                 case KEY_UNDO_IGNORED_DEVICES_FOLDERS:
                     Util.getAlertDialogBuilder(getActivity())
