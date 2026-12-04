@@ -210,7 +210,7 @@ public class SyncthingService extends Service {
         mStoragePermissionGranted = PermissionUtil.haveStoragePermission(this);
 
         if (mNotificationHandler != null) {
-            mNotificationHandler.setAppShutdownInProgress(false);
+            mNotificationHandler.onServiceCreated(this);
         }
     }
 
@@ -225,6 +225,12 @@ public class SyncthingService extends Service {
             if (mNotificationHandler != null) {
                 mNotificationHandler.showStoragePermissionRevokedNotification(this);
             }
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        if (!mNotificationHandler.updatePersistentNotification(this)) {
+            Log.e(TAG, "Stopping SyncthingService because it could not enter the foreground.");
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -794,6 +800,10 @@ public class SyncthingService extends Service {
             Log.i(TAG, "Shutting down syncthing binary due to missing storage permission.");
             shutdown(State.DISABLED, () -> {});
         }
+        if (mNotificationHandler != null) {
+            mNotificationHandler.updatePersistentNotification(this);
+            mNotificationHandler.onServiceDestroyed(this);
+        }
         super.onDestroy();
     }
 
@@ -960,7 +970,9 @@ public class SyncthingService extends Service {
         Log.v(TAG, "onServiceStateChange: from " + mCurrentState + " to " + newState);
         mCurrentState = newState;
         mHandler.post(() -> {
-            mNotificationHandler.updatePersistentNotification(this);
+            if (!mDestroyed) {
+                mNotificationHandler.updatePersistentNotification(this);
+            }
             for (Iterator<OnServiceStateChangeListener> i = mOnServiceStateChangeListeners.iterator();
                  i.hasNext(); ) {
                 OnServiceStateChangeListener listener = i.next();

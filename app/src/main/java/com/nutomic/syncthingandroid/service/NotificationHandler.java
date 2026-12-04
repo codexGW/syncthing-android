@@ -44,7 +44,8 @@ public class NotificationHandler {
     private final NotificationChannel mPersistentChannelWaiting;
     private final NotificationChannel mInfoChannel;
 
-    private Boolean lastStartForegroundService = false;
+    private final ForegroundNotificationCoordinator mForegroundState =
+            new ForegroundNotificationCoordinator();
     private Boolean appShutdownInProgress = false;
 
     public NotificationHandler(Context context) {
@@ -96,8 +97,11 @@ public class NotificationHandler {
 
     /**
      * Shows, updates or hides the notification.
+     *
+     * @return {@code false} if initial foreground promotion on API 26+ was refused and the caller
+     *         must abort service startup; {@code true} otherwise.
      */
-    public void updatePersistentNotification(SyncthingService service) {
+    public boolean updatePersistentNotification(SyncthingService service) {
         boolean startServiceOnBoot = mPreferences.getBoolean(Constants.PREF_START_SERVICE_ON_BOOT, false);
         State currentServiceState = service.getCurrentState();
         boolean syncthingRunning = currentServiceState == SyncthingService.State.ACTIVE ||
@@ -123,14 +127,6 @@ public class NotificationHandler {
                  * "default" or "low_priority" notification, but not "none".
                  */
                  startForegroundService = true;
-            }
-        }
-
-        // Check if we have to stopForeground.
-        if (startForegroundService != lastStartForegroundService) {
-            if (!startForegroundService) {
-                Log.v(TAG, "Stopping foreground service");
-                ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_DETACH);
             }
         }
 
@@ -169,25 +165,50 @@ public class NotificationHandler {
                 .setPriority(NotificationCompat.PRIORITY_MIN)
                 .setContentIntent(PendingIntent.getActivity(mContext, 0, intent, Constants.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
         Notification notification = builder.build();
-        boolean inForeground = false;
-        if (!appShutdownInProgress) {
-            if (startForegroundService) {
-                Log.v(TAG, "Starting foreground service or updating notification");
-                inForeground = ForegroundServiceCompat.startForegroundSpecialUse(service, idToShow, notification);
-                if (!inForeground) {
-                    mNotificationManager.notify(idToShow, notification);
-                }
-            } else {
-                Log.v(TAG, "Updating notification");
-                mNotificationManager.notify(idToShow, notification);
-            }
-        } else {
-            mNotificationManager.cancel(idToShow);
-        }
-        mNotificationManager.cancel(idToCancel);
+        ForegroundNotificationCoordinator.Outcome outcome = mForegroundState.update(
+                service,
+                Build.VERSION.SDK_INT,
+                appShutdownInProgress,
+                startForegroundService,
+                new ForegroundNotificationCoordinator.Actions() {
+                    @Override
+                    public boolean startForeground() {
+                        Log.v(TAG, "Starting foreground service or updating notification");
+                        return ForegroundServiceCompat.startForegroundSpecialUse(service, idToShow, notification);
+                    }
 
-        // Remember last notification visibility.
-        lastStartForegroundService = inForeground;
+                    @Override
+                    public void stopForeground() {
+                        Log.v(TAG, "Stopping foreground service");
+                        ServiceCompat.stopForeground(service, ServiceCompat.STOP_FOREGROUND_DETACH);
+                    }
+
+                    @Override
+                    public void notifyPersistent() {
+                        Log.v(TAG, "Updating notification");
+                        mNotificationManager.notify(idToShow, notification);
+                    }
+
+                    @Override
+                    public void cancelShown() {
+                        mNotificationManager.cancel(idToShow);
+                    }
+
+                    @Override
+                    public void cancelOther() {
+                        mNotificationManager.cancel(idToCancel);
+                    }
+                });
+        return outcome != ForegroundNotificationCoordinator.Outcome.INITIAL_PROMOTION_REFUSED;
+    }
+
+    public void onServiceCreated(SyncthingService service) {
+        appShutdownInProgress = false;
+        mForegroundState.onServiceCreated(service);
+    }
+
+    public void onServiceDestroyed(SyncthingService service) {
+        mForegroundState.onServiceDestroyed(service);
     }
 
     /**
