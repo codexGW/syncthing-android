@@ -72,7 +72,9 @@ public abstract class SyncthingActivity extends ThemedAppCompatActivity implemen
     protected void onResume() {
         super.onResume();
         if (shouldBindToService()) {
-            mServiceBound = bindService(new Intent(this, SyncthingService.class), this, Context.BIND_AUTO_CREATE);
+            // The connection must be released with unbindService() even if bindService() returns false.
+            bindService(new Intent(this, SyncthingService.class), this, Context.BIND_AUTO_CREATE);
+            mServiceBound = true;
         }
     }
 
