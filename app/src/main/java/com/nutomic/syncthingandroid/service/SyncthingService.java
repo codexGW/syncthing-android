@@ -229,6 +229,8 @@ public class SyncthingService extends Service {
             return START_NOT_STICKY;
         }
 
+        mNotificationHandler.cancelStoragePermissionRevokedNotification();
+
         if (!mNotificationHandler.updatePersistentNotification(this)) {
             Log.e(TAG, "Stopping SyncthingService because it could not enter the foreground.");
             stopSelf();

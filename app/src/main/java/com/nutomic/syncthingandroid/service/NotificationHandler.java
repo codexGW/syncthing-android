@@ -306,6 +306,10 @@ public class NotificationHandler {
         mNotificationManager.notify(ID_MISSING_PERM, notification);
     }
 
+    public void cancelStoragePermissionRevokedNotification() {
+        mNotificationManager.cancel(ID_MISSING_PERM);
+    }
+
     public void showRestartNotification() {
         Intent intent = new Intent(mContext, SyncthingService.class)
                 .setAction(SyncthingService.ACTION_RESTART);
