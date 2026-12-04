@@ -196,11 +196,9 @@
         android:title="@string/category_debug">
 
         <Preference
+            android:key="open_log"
             android:title="@string/open_log"
-            android:summary="@string/open_log_summary">
-            <intent
-                android:action=".activities.LogActivity" />
-        </Preference>
+            android:summary="@string/open_log_summary" />
 
         <CheckBoxPreference
             android:key="notify_crashes"
