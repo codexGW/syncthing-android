@@ -65,7 +65,6 @@ public class RunConditionMonitor {
 
     private final Context mContext;
     @Inject SharedPreferences mPreferences;
-    private ReceiverManager mReceiverManager;
 
     /**
      * Sending callback notifications through {@link OnRunConditionChangedListener} is enabled if not null.
@@ -117,7 +116,7 @@ public class RunConditionMonitor {
             ContentResolver.removeStatusChangeListener(mSyncStatusObserverHandle);
             mSyncStatusObserverHandle = null;
         }
-        mReceiverManager.unregisterAllReceivers(mContext);
+        ReceiverManager.unregisterAllReceivers(mContext);
     }
 
     private class BatteryReceiver extends BroadcastReceiver {
@@ -308,6 +307,9 @@ public class RunConditionMonitor {
      */
     private boolean isCharging() {
         Intent intent = mContext.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (intent == null) {
+            return false;
+        }
         int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
         return plugged == BatteryManager.BATTERY_PLUGGED_AC ||
                 plugged == BatteryManager.BATTERY_PLUGGED_USB ||

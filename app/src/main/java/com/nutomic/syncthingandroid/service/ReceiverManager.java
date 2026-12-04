@@ -16,6 +16,13 @@ public class ReceiverManager {
 
     private static List<BroadcastReceiver> mReceivers = new ArrayList<BroadcastReceiver>();
 
+    /**
+     * Registers without an export flag on purpose. Every filter passed here must contain only
+     * protected system broadcast actions. Those are exempt from the targetSdk 34 requirement to
+     * pass RECEIVER_EXPORTED or RECEIVER_NOT_EXPORTED, and Android 13 does not deliver the
+     * initial sticky broadcast (such as CONNECTIVITY_ACTION) to a receiver registered with
+     * RECEIVER_NOT_EXPORTED.
+     */
     public static synchronized void registerReceiver(Context context, BroadcastReceiver receiver, IntentFilter intentFilter) {
         mReceivers.add(receiver);
         context.registerReceiver(receiver, intentFilter);
