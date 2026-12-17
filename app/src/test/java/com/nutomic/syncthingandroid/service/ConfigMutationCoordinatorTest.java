@@ -105,7 +105,7 @@ public class ConfigMutationCoordinatorTest {
     }
 
     /**
-     * In-memory Syncthing v2.1.7 REST config server implementing {@code /rest/config/*}, including
+     * In-memory Syncthing v2.x REST config server implementing {@code /rest/config/*}, including
      * Syncthing's {@code VersioningConfiguration.UnmarshalJSON} default-reset behavior when fields
      * like {@code cleanupIntervalS} are omitted from a versioning patch.
      */

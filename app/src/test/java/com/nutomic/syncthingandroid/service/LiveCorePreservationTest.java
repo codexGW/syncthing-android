@@ -64,7 +64,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Live integration tests against a real compiled Syncthing v2.1.7 host binary when
+ * Live integration tests against a real compiled Syncthing v2.x host binary when
  * {@code SYNCTHING_LIVE_CORE_BIN} is provided (system property or environment variable).
  * Skips cleanly on plain {@code ./gradlew testDebugUnitTest} runs without a host binary.
  */
@@ -82,7 +82,7 @@ public class LiveCorePreservationTest {
             bin = System.getenv("SYNCTHING_LIVE_CORE_BIN");
         }
         Assume.assumeTrue(
-                "SYNCTHING_LIVE_CORE_BIN not set; skipping live Syncthing v2.1.7 integration tests",
+                "SYNCTHING_LIVE_CORE_BIN not set; skipping live Syncthing v2.x integration tests",
                 bin != null && !bin.isEmpty() && new File(bin).isFile());
         return bin;
     }
@@ -365,7 +365,7 @@ public class LiveCorePreservationTest {
             runSync(cb -> coordinator.removeFolder("swap-share", cb), true);
 
             // Duplicate createFolder and duplicate addDeviceNormalized fail with CONFLICT
-            // without overwriting the existing folder or device in live Syncthing v2.1.7!
+            // without overwriting the existing folder or device in live Syncthing v2.x!
             Folder dupDocs = new Folder();
             dupDocs.id = "docs";
             dupDocs.label = "Overwrite Docs";
@@ -467,7 +467,7 @@ public class LiveCorePreservationTest {
         String idA;
         String idB;
 
-        // Boot Home B so Syncthing v2.1.7 generates real Ed25519 cert/key + ECDSA https-cert/https-key + index-v2.
+        // Boot Home B so Syncthing v2.x generates real Ed25519 cert/key + ECDSA https-cert/https-key + index-v2.
         try (LiveSyncthingInstance instB = LiveSyncthingInstance.createAndStart(bin, homeB, tmp.getRoot())) {
             idB = instB.getMyId();
             ConfigBackupManager.ValidationResult homeBCheck = ConfigBackupManager.validateBackupSet(homeB);
@@ -512,7 +512,7 @@ public class LiveCorePreservationTest {
         try (LiveSyncthingInstance inst = LiveSyncthingInstance.createAndStart(bin, homeDir, tmp.getRoot())) {
             originalDeviceId = inst.getMyId();
 
-            // Add Folder A and Folder B (v1) to running v2.1.7 core.
+            // Add Folder A and Folder B (v1) to running v2.x core.
             JsonObject cfg = inst.getConfigJson();
             cfg.getAsJsonArray("folders").add(makeBasicFolder("folderA", "Folder A", folderADir, originalDeviceId));
             cfg.getAsJsonArray("folders").add(makeBasicFolder("folderB", "Folder B", folderBDir1, originalDeviceId));
@@ -552,7 +552,7 @@ public class LiveCorePreservationTest {
         assertTrue("index-v2 must survive same-identity import with changed Folder B path",
                 new File(homeDir, ConfigBackupManager.DATABASE_V2_DIR).isDirectory());
 
-        // Restart Syncthing v2.1.7 and prove Folder B moved AND Folder A's deletion history SURVIVED in index-v2!
+        // Restart Syncthing v2.x and prove Folder B moved AND Folder A's deletion history SURVIVED in index-v2!
         try (LiveSyncthingInstance restarted = LiveSyncthingInstance.startExisting(bin, homeDir, tmp.getRoot())) {
             assertEquals(originalDeviceId, restarted.getMyId());
             JsonObject folderB = StrictJson.parseObject(restarted.rawGet("/rest/config/folders/folderB"));
@@ -748,7 +748,7 @@ public class LiveCorePreservationTest {
 
     /**
      * Synchronous {@link ConfigMutationCoordinator.ConfigTransport} backed by a loopback
-     * {@link SSLSocket} HTTP/1.1 client speaking directly to a real running Syncthing v2.1.7 process.
+     * {@link SSLSocket} HTTP/1.1 client speaking directly to a real running Syncthing v2.x process.
      */
     private static final class LiveHttpTransport implements ConfigMutationCoordinator.ConfigTransport {
         private final LiveSyncthingInstance instance;
