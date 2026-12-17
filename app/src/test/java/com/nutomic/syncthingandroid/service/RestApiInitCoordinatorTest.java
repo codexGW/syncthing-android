@@ -502,7 +502,7 @@ public class RestApiInitCoordinatorTest {
         // Reload path also accepts the exact same core-supported payload.
         assertNotNull(RestApiInitCoordinator.parseConfig(configWithBoth, LOCAL_ID));
 
-        // Display/editor parsers fall back to Syncthing v2.1.7 core defaults without throwing.
+        // Display/editor parsers fall back to Syncthing v2.x core defaults without throwing.
         assertEquals(31536000L, Folder.Versioning.parseStaggeredMaxAgeSeconds(
                 listener.lastConfig.folders.get(0).versioning.params.get("maxAge")));
         assertEquals(5, Folder.Versioning.parseSimpleKeep(
