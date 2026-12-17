@@ -23,7 +23,7 @@ fun parseBooleanGradleProperty(name: String): Boolean {
 val allowUnsignedRelease = parseBooleanGradleProperty("allowUnsignedRelease")
 val releaseRehearsal = parseBooleanGradleProperty("releaseRehearsal")
 // Version code scheme: MAJOR * 1_000_000 + MINOR * 10_000 + PATCH * 100 + N
-val baseVersionCode = 2010703
+val baseVersionCode = 2020001
 if (releaseRehearsal && baseVersionCode <= 1) {
     throw GradleException("baseVersionCode ($baseVersionCode) must be > 1 for -PreleaseRehearsal=true.")
 }
@@ -80,7 +80,7 @@ android {
         minSdk = 21
         targetSdk = 34
         versionCode = if (releaseRehearsal) baseVersionCode - 1 else baseVersionCode
-        versionName = "2.1.7.3"
+        versionName = "2.2.0.1"
         testApplicationId = "io.github.codexgw.syncthingandroid.test"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         resValue("string", "app_label", "Syncthing")
